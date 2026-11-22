@@ -11,12 +11,20 @@ import (
 
 var safeHTTPError = regexp.MustCompile(`^(payment provider|Stripe checkout|Waffo|PayPal) (returned|checkout returned) HTTP [0-9]{3}$`)
 
+// ErrCheckoutExpired means the provider explicitly rejected the persisted
+// checkout deadline before creating a session. Transport and transient errors
+// must never be treated as permission to create a replacement checkout.
+var ErrCheckoutExpired = errors.New("payment checkout creation window has expired")
+
 // SafeError is a bounded user-facing explanation. Provider response bodies,
 // SDK error messages and transport request URLs can contain sensitive details;
 // this function never relays them. Local validation messages are allowlisted.
 func SafeError(err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, ErrCheckoutExpired) {
+		return "Payment checkout expired. Please start a new donation."
 	}
 	message := err.Error()
 	if strings.HasPrefix(message, "Waffo product saved; first publish failed") {

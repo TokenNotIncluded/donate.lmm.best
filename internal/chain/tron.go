@@ -42,6 +42,9 @@ func (s *Service) tron(ctx context.Context, q Quote, id string) (Evidence, error
 		return Evidence{}, errors.New("rpc_unavailable")
 	}
 	if r.Result == "FAILED" || r.Receipt.Result != "SUCCESS" {
+		if !final {
+			return waiting(), nil
+		}
 		v := invalid("execution_failed")
 		v.State = "failed"
 		return v, nil
@@ -78,6 +81,9 @@ func (s *Service) tron(ctx context.Context, q Quote, id string) (Evidence, error
 		}
 	}
 	if amount.Sign() <= 0 {
+		if !final {
+			return waiting(), nil
+		}
 		if found {
 			return invalid("wrong_recipient"), nil
 		}

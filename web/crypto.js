@@ -26,8 +26,8 @@ export function createCryptoUI({request,getCheckout,applyStatus,getLocale}){
   renderNetworks(site,network);$('#crypto-price-note').textContent=t('price');
  }
  function renderNetworks(site,selected=$('#crypto-network').value){const options=(site.crypto_options||[]).filter(o=>o.asset===$('#crypto-asset').value);$('#crypto-network').replaceChildren(...options.map(o=>new Option(o.label && o.label!==o.asset?`${o.name} · ${o.label}`:o.name,o.network,false,o.network===selected)));}
- async function submitHash(hash){
-  const c=getCheckout();if(!c?.crypto)return;
+ async function submitHash(hash,c=getCheckout()){
+  if(!c?.crypto)return;
   const result=await request(`/api/donations/${encodeURIComponent(c.id)}/transactions`,{method:'POST',body:JSON.stringify({status_token:c.status_token,network:c.crypto.network,tx_id:hash})});
   if(getCheckout()?.id===c.id)applyStatus(result);
  }
@@ -63,9 +63,11 @@ export function createCryptoUI({request,getCheckout,applyStatus,getLocale}){
     const {paySolana}=await import('/wallet-solana.js');
     hash=await paySolana(q,$('#crypto-wallet-select')?.value,account=>request(`/api/donations/${encodeURIComponent(c.id)}/wallet`,{method:'POST',body:JSON.stringify({status_token:c.status_token,account})}));
    }
-   hash=normalizedHash(q.family,hash);saveHash(c.id,hash);if(getCheckout()?.id!==c.id)return;$('#crypto-tx').value=hash;$('#crypto-manual').open=true;feedback(t('hashSaved'));await submitHash(hash);
+   hash=normalizedHash(q.family,hash);saveHash(c.id,hash);
+   if(getCheckout()?.id===c.id){$('#crypto-tx').value=hash;$('#crypto-manual').open=true;feedback(t('hashSaved'));}
+   await submitHash(hash,c);
   }catch(error){if(getCheckout()?.id===c.id){feedback(error.code===4001 || /reject|cancel/i.test(error.message)?t('wallet_rejected'):copy.en[error.message]?t(error.message):error.message && !error.code && /节点/.test(error.message)?t('rpc_unavailable'):t('walletError'));$('#crypto-manual').open=true;}}
-  finally{busy=false;if(getCheckout()?.id===c.id)render(getCheckout());}
+  finally{busy=false;if(getCheckout())render(getCheckout());}
  }
  function render(c){
   translate();const q=c?.crypto;$('#crypto-panel').hidden=!q;$('#thanks-crypto-summary').hidden=!q || c.status!=='confirmed';if(!q){stop();return;}
@@ -74,7 +76,7 @@ export function createCryptoUI({request,getCheckout,applyStatus,getLocale}){
    $('#crypto-qr-mode').addEventListener('change',()=>render(getCheckout()));
    $('#crypto-tx').value=savedHash(c.id);
    $('#crypto-tx').addEventListener('input',()=>transactionFeedback(''));
-   $('#crypto-tx-form').addEventListener('submit',async event=>{event.preventDefault();if(busy)return;const id=getCheckout()?.id;busy='transaction';render(getCheckout());transactionFeedback('');try{await submitHash($('#crypto-tx').value.trim());}catch(error){transactionFeedback((error.reason?t(error.reason):error.message)+(error.reason==='invalid_tx_id'?` ${t('txRecovery')}`:''),true);}finally{busy=false;if(getCheckout()?.id===id)render(getCheckout());}});
+   $('#crypto-tx-form').addEventListener('submit',async event=>{event.preventDefault();if(busy)return;const checkout=getCheckout();busy='transaction';render(checkout);transactionFeedback('');try{await submitHash($('#crypto-tx').value.trim(),checkout);}catch(error){if(getCheckout()?.id===checkout?.id)transactionFeedback((error.reason?t(error.reason):error.message)+(error.reason==='invalid_tx_id'?` ${t('txRecovery')}`:''),true);}finally{busy=false;if(getCheckout())render(getCheckout());}});
    if(q.family==='evm' && evmProviders.length>1){$('#crypto-wallet-select').replaceChildren(...evmProviders.map(p=>new Option(p.info.name,p.info.uuid)));$('#crypto-wallet-label').hidden=false;}
    if(q.family==='solana'){import('/wallet-solana.js').then(({solanaWallets})=>{if(getCheckout()?.id!==c.id)return;const wallets=solanaWallets();if(wallets.length>1){$('#crypto-wallet-select').replaceChildren(...wallets.map(w=>new Option(w.name,w.name)));$('#crypto-wallet-label').hidden=false;}}).catch(()=>{});}
   }

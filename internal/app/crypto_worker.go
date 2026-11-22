@@ -135,13 +135,13 @@ func (a *App) runCrypto(ctx context.Context) {
 		wg.Wait()
 	}()
 	// Reconnect/startup: reverify only persisted waiting transaction IDs.
-	a.DB.ExecContext(ctx, "UPDATE crypto_transactions SET next_check=? WHERE state IN ('submitted','confirming')", time.Now().Unix())
+	a.DB.ExecContext(ctx, "UPDATE crypto_transactions SET next_check=? WHERE state IN ('submitted','confirming') AND donation_id IN (SELECT id FROM donations WHERE status NOT IN ('confirmed','refunded'))", time.Now().Unix())
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		// Quotes preserve old networks even after an operator retires them.
-		rows, e := a.DB.QueryContext(ctx, `SELECT DISTINCT p.quote FROM crypto_payments p JOIN crypto_transactions t ON t.donation_id=p.donation_id WHERE t.state IN ('submitted','confirming')`)
+		rows, e := a.DB.QueryContext(ctx, `SELECT DISTINCT p.quote FROM crypto_payments p JOIN crypto_transactions t ON t.donation_id=p.donation_id JOIN donations d ON d.id=p.donation_id WHERE t.state IN ('submitted','confirming') AND d.status NOT IN ('confirmed','refunded')`)
 		quotes := []chain.Quote{}
 		if e == nil {
 			for rows.Next() {
@@ -175,7 +175,10 @@ func (a *App) runCrypto(ctx context.Context) {
 			}
 		}
 		var id, txID string
-		e = a.DB.QueryRowContext(ctx, "SELECT donation_id,tx_id FROM crypto_transactions WHERE state IN ('submitted','confirming') AND next_check<=? ORDER BY next_check LIMIT 1", time.Now().Unix()).Scan(&id, &txID)
+		// A settled payment can retain another submitted hash (for example, a
+		// replaced wallet transaction). Its evidence stays on the receipt, but
+		// must not monopolize this queue after verifyCrypto stops settling it.
+		e = a.DB.QueryRowContext(ctx, "SELECT t.donation_id,t.tx_id FROM crypto_transactions t JOIN donations d ON d.id=t.donation_id WHERE t.state IN ('submitted','confirming') AND d.status NOT IN ('confirmed','refunded') AND t.next_check<=? ORDER BY t.next_check LIMIT 1", time.Now().Unix()).Scan(&id, &txID)
 		if e == nil {
 			unlock := a.lockCheckout("crypto_" + id)
 			err := a.verifyCrypto(ctx, id, txID)
@@ -189,7 +192,7 @@ func (a *App) runCrypto(ctx context.Context) {
 		}
 		var next int64
 		a.DB.QueryRowContext(ctx, `SELECT coalesce(min(due),0) FROM (
-   SELECT next_check AS due FROM crypto_transactions WHERE state IN ('submitted','confirming')
+   SELECT t.next_check AS due FROM crypto_transactions t JOIN donations d ON d.id=t.donation_id WHERE t.state IN ('submitted','confirming') AND d.status NOT IN ('confirmed','refunded')
    UNION ALL SELECT cast(strftime('%s',d.expires_at) AS INTEGER) AS due FROM crypto_payments p JOIN donations d ON d.id=p.donation_id WHERE p.state='open'
    UNION ALL SELECT p.deadline AS due FROM crypto_payments p WHERE p.state IN ('invalid','failed','partial','expired') AND p.reason<>'confirmation_timeout')`).Scan(&next)
 		delay := 24 * time.Hour

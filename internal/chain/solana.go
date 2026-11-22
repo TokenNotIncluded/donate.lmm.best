@@ -43,12 +43,15 @@ func (s *Service) solana(ctx context.Context, q Quote, id string) (Evidence, err
 		return waiting(), nil
 	}
 	st := statuses.Value[0]
+	final := st.Confirmation == "finalized"
 	if len(st.Err) > 0 && string(st.Err) != "null" {
+		if !final {
+			return waiting(), nil
+		}
 		v := invalid("execution_failed")
 		v.State = "failed"
 		return v, nil
 	}
-	final := st.Confirmation == "finalized"
 	commitment := "confirmed"
 	if final {
 		commitment = "finalized"
@@ -64,6 +67,9 @@ func (s *Service) solana(ctx context.Context, q Quote, id string) (Evidence, err
 		return Evidence{}, errors.New("rpc_unavailable")
 	}
 	if len(r.Meta.Err) == 0 || string(r.Meta.Err) != "null" {
+		if !final {
+			return waiting(), nil
+		}
 		v := invalid("execution_failed")
 		v.State = "failed"
 		return v, nil
@@ -100,6 +106,9 @@ func (s *Service) solana(ctx context.Context, q Quote, id string) (Evidence, err
 		sum.Sub(sum, v)
 	}
 	if sum.Sign() <= 0 {
+		if !final {
+			return waiting(), nil
+		}
 		if found {
 			return invalid("no_transfer"), nil
 		}

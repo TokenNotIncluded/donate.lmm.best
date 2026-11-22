@@ -93,6 +93,8 @@ func (s *Service) checkoutWaffo(ctx context.Context, m Method, in CheckoutReques
 		"priceSnapshot":           map[string]any{"amount": amountString(in.AmountMinor, in.Currency), "taxIncluded": true, "taxCategory": m.Config["tax_category"]},
 		"orderMerchantExternalId": in.ID, "metadata": map[string]string{"donation_id": in.ID, "method_id": m.ID},
 		"successUrl": in.ReturnURL, "darkMode": true, "expiresInSeconds": 2700, "withTrial": false,
+		// Store coupons must not change the fixed donation amount in the ledger.
+		"allowPromotionCodes": false,
 	}
 	if in.Email != "" {
 		input["buyerEmail"] = in.Email

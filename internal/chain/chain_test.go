@@ -130,6 +130,10 @@ func TestEVMEvidence(t *testing.T) {
 		{name: "wrong recipient", state: "invalid", reason: "wrong_recipient", alter: func(r *evmReceipt) { r.Logs[0].Topics[2] = "0x" + strings.Repeat("0", 64) }},
 		{name: "self transfer cannot settle", state: "invalid", reason: "wrong_recipient", alter: func(r *evmReceipt) { r.Logs[0].Topics[1] = to }},
 		{name: "execution reverted", state: "failed", reason: "execution_failed", alter: func(r *evmReceipt) { r.Status = "0x0" }},
+		{name: "reverted orphaned receipt remains retryable", state: "submitted", reason: "not_found", reorg: true, alter: func(r *evmReceipt) { r.Status = "0x0" }},
+		{name: "reverted unfinalized receipt remains retryable", state: "submitted", reason: "not_found", unfinal: true, alter: func(r *evmReceipt) { r.Status = "0x0" }},
+		{name: "wrong token in orphaned receipt remains retryable", state: "submitted", reason: "not_found", reorg: true, alter: func(r *evmReceipt) { r.Logs[0].Address = "0x" + strings.Repeat("2", 40) }},
+		{name: "wrong recipient before finality remains retryable", state: "submitted", reason: "not_found", unfinal: true, alter: func(r *evmReceipt) { r.Logs[0].Topics[2] = "0x" + strings.Repeat("0", 64) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,7 +220,11 @@ func TestTronUsesIrreversibleReceiptAndNetAmount(t *testing.T) {
 			}
 			r.Logs[0].Topics[1] = to
 			v, e = s.Verify(context.Background(), q, id)
-			if e != nil || v.State != "invalid" {
+			want := "invalid"
+			if !final {
+				want = "submitted"
+			}
+			if e != nil || v.State != want {
 				t.Fatalf("self transfer accepted %+v %v", v, e)
 			}
 		})
@@ -261,6 +269,49 @@ func TestSolanaChecksFinalityAndNetBalances(t *testing.T) {
 		})
 	}
 }
+
+func TestChainExecutionFailureWaitsForFinality(t *testing.T) {
+	for _, family := range []string{"tron", "solana"} {
+		for _, final := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/final=%t", family, final), func(t *testing.T) {
+				q := fixtureQuote(family)
+				id := strings.Repeat("b", 64)
+				if family == "solana" {
+					id = base58.Encode(bytes.Repeat([]byte{7}, 64))
+				}
+				s := mockService(t, func(method string, _ []json.RawMessage, path string) any {
+					switch {
+					case path == "/wallet/getblockbynum":
+						return map[string]string{"blockID": q.Network.GenesisHash}
+					case path == "/walletsolidity/gettransactioninfobyid" && !final:
+						return map[string]any{}
+					case path == "/walletsolidity/gettransactioninfobyid", path == "/wallet/gettransactioninfobyid":
+						return map[string]any{"id": id, "result": "FAILED", "receipt": map[string]string{"result": "REVERT"}}
+					case method == "getGenesisHash":
+						return q.Network.GenesisHash
+					case method == "getSignatureStatuses":
+						status := "confirmed"
+						if final {
+							status = "finalized"
+						}
+						return map[string]any{"value": []any{map[string]any{"err": map[string]string{"error": "failed"}, "confirmationStatus": status}}}
+					}
+					t.Fatalf("unexpected request %s %s", method, path)
+					return nil
+				})
+				v, err := s.Verify(context.Background(), q, id)
+				want := "submitted"
+				if final {
+					want = "failed"
+				}
+				if err != nil || v.State != want {
+					t.Fatalf("failure finality: %+v %v; want %s", v, err, want)
+				}
+			})
+		}
+	}
+}
+
 func TestRPCTransportRejectsInternalNetworks(t *testing.T) {
 	for _, s := range []string{"127.0.0.1", "10.0.0.1", "100.100.100.200", "169.254.169.254", "::1", "::ffff:192.168.1.1", "fc00::1", "2001:db8::1"} {
 		if publicIP(netip.MustParseAddr(s)) {

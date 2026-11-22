@@ -222,31 +222,7 @@ func paypalMatchCapture(unit paypalUnit, original int64, capture paypalCapture) 
 	return nil
 }
 
-func (s *Service) capturePayPal(ctx context.Context, m Method, orderID string) (Confirmation, error) {
-	if !paypalIdentifier(orderID) {
-		return Confirmation{}, errors.New("invalid PayPal order ID")
-	}
-	base, token, err := s.paypalAccessToken(ctx, m)
-	if err != nil {
-		return Confirmation{}, err
-	}
-	headers := paypalHeaders(token)
-	headers.Set("PayPal-Request-Id", "donate-capture-"+orderID)
-	var order paypalOrder
-	path := base + "/v2/checkout/orders/" + url.PathEscape(orderID)
-	captureErr := s.requestJSON(ctx, http.MethodPost, path+"/capture", headers, map[string]any{}, &order)
-	if captureErr == nil && order.ID != orderID {
-		return Confirmation{}, errors.New("PayPal capture order does not match")
-	}
-	// Capture responses can omit purchase-unit metadata even when the capture
-	// succeeded. Read the order to recover our amount and donation references.
-	// This also safely handles a repeated return after ORDER_ALREADY_CAPTURED.
-	if err := s.requestJSON(ctx, http.MethodGet, path, paypalHeaders(token), nil, &order); err != nil {
-		if captureErr != nil {
-			return Confirmation{}, captureErr
-		}
-		return Confirmation{}, err
-	}
+func paypalCompletedOrder(order paypalOrder, orderID string) (Confirmation, error) {
 	unit, amount, err := paypalDonationUnit(order, orderID)
 	if err != nil {
 		return Confirmation{}, err
@@ -259,6 +235,42 @@ func (s *Service) capturePayPal(ctx context.Context, m Method, orderID string) (
 		return Confirmation{}, err
 	}
 	return Confirmation{EventID: "paypal-capture-" + capture.ID, DonationID: unit.CustomID, Reference: orderID, AmountMinor: amount, Currency: unit.Amount.Currency, Paid: true}, nil
+}
+
+func (s *Service) capturePayPal(ctx context.Context, m Method, orderID string) (Confirmation, error) {
+	if !paypalIdentifier(orderID) {
+		return Confirmation{}, errors.New("invalid PayPal order ID")
+	}
+	base, token, err := s.paypalAccessToken(ctx, m)
+	if err != nil {
+		return Confirmation{}, err
+	}
+	headers := paypalHeaders(token)
+	headers.Set("PayPal-Request-Id", "donate-capture-"+orderID)
+	var captured paypalOrder
+	path := base + "/v2/checkout/orders/" + url.PathEscape(orderID)
+	captureErr := s.requestJSON(ctx, http.MethodPost, path+"/capture", headers, map[string]any{}, &captured)
+	if captureErr == nil && captured.ID != orderID {
+		return Confirmation{}, errors.New("PayPal capture order does not match")
+	}
+	if captureErr == nil {
+		// A complete authenticated capture response already proves the payment.
+		// Do not make successful settlement depend on a second network request.
+		if confirmed, err := paypalCompletedOrder(captured, orderID); err == nil {
+			return confirmed, nil
+		}
+	}
+	// Capture responses can omit purchase-unit metadata even when the capture
+	// succeeded. Read the order to recover our amount and donation references.
+	// This also safely handles a repeated return after ORDER_ALREADY_CAPTURED.
+	var order paypalOrder
+	if err := s.requestJSON(ctx, http.MethodGet, path, paypalHeaders(token), nil, &order); err != nil {
+		if captureErr != nil {
+			return Confirmation{}, captureErr
+		}
+		return Confirmation{}, err
+	}
+	return paypalCompletedOrder(order, orderID)
 }
 
 func paypalCertificateURL(value string) bool {

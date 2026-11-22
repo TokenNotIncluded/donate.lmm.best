@@ -228,6 +228,62 @@ func TestCryptoKnownHashConfirmationRecoveryAndDeadline(t *testing.T) {
 	rr = requestJSON(t, f.a.Routes(), "POST", "/api/donations/"+next.ID+"/transactions", map[string]string{"status_token": next.StatusToken, "network": "plasma", "tx_id": cryptoHash("b")}, nil)
 	expectStatus(t, rr, 409)
 }
+
+func TestCryptoWorkerSkipsUnresolvedHashesOfSettledDonations(t *testing.T) {
+	for _, status := range []string{"confirmed", "refunded"} {
+		t.Run(status, func(t *testing.T) {
+			f := newCryptoFixture(t)
+			first := f.create(t, "crypto-worker-first-payment", "plasma")
+			abandonedHash := cryptoHash("a")
+			f.submit(t, first, abandonedHash)
+			f.amounts[cryptoHash("b")] = 10000000
+			if got := f.submit(t, first, cryptoHash("b")); got["status"] != "confirmed" {
+				t.Fatal(got)
+			}
+			if status == "refunded" {
+				if _, err := f.a.DB.Exec("UPDATE donations SET status='refunded' WHERE id=?", first.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Leave an earlier unresolved hash on the settled receipt, as a wallet
+			// replacement does. A later donor must still be verified on restart.
+			if _, err := f.a.DB.Exec("UPDATE crypto_transactions SET next_check=0 WHERE donation_id=? AND tx_id=?", first.ID, abandonedHash); err != nil {
+				t.Fatal(err)
+			}
+			next := f.create(t, "crypto-worker-next-payment", "plasma")
+			nextHash := cryptoHash("c")
+			f.submit(t, next, nextHash)
+			f.amounts[nextHash] = 10000000
+
+			updates, unsubscribe, err := f.a.cryptoHub.subscribe(next.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unsubscribe()
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); f.a.runCrypto(ctx) }()
+			defer func() { cancel(); <-done }()
+			select {
+			case <-updates:
+			case <-time.After(3 * time.Second):
+				t.Fatal("an unresolved hash on a settled donation blocked the next donor's payment")
+			}
+			row, err := f.a.donation(next.ID)
+			if err != nil || row.Status != "confirmed" {
+				t.Fatalf("next donor was not settled: %+v, %v", row, err)
+			}
+			var state, evidence string
+			if err = f.a.DB.QueryRow("SELECT state,evidence FROM crypto_transactions WHERE donation_id=? AND tx_id=?", first.ID, abandonedHash).Scan(&state, &evidence); err != nil {
+				t.Fatal(err)
+			}
+			if state != "submitted" || !strings.Contains(evidence, `"not_found"`) {
+				t.Fatal("the unresolved transaction's receipt evidence was discarded")
+			}
+		})
+	}
+}
+
 func TestCryptoSignedEventsCannotSettleAndAreIdempotent(t *testing.T) {
 	f := newCryptoFixture(t)
 	d := f.create(t, "crypto-incoming-hook-order", "plasma")

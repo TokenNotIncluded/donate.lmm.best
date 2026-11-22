@@ -152,6 +152,28 @@ func TestPayPalCaptureRetryReadsExistingOrder(t *testing.T) {
 	}
 }
 
+func TestPayPalCaptureUsesCompleteEvidenceWithoutOrderRead(t *testing.T) {
+	orderReads := 0
+	s := &Service{Client: &http.Client{Transport: paypalTestTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/v1/oauth2/token":
+			return paypalTestResponse(`{"access_token":"test-token","token_type":"Bearer"}`), nil
+		case "/v2/checkout/orders/ORDER123/capture":
+			return paypalTestResponse(paypalTestOrder), nil
+		case "/v2/checkout/orders/ORDER123":
+			orderReads++
+			return paymentResponse(http.StatusServiceUnavailable, `{"name":"SERVICE_UNAVAILABLE"}`), nil
+		default:
+			t.Fatalf("unexpected request %s", req.URL)
+			return nil, nil
+		}
+	})}}
+	got, err := s.capturePayPal(context.Background(), paypalTestMethod(), "ORDER123")
+	if err != nil || !got.Paid || got.AmountMinor != 1234 || got.DonationID != "donation123" || got.Reference != "ORDER123" || orderReads != 0 {
+		t.Fatalf("completed capture must not depend on another provider request: %+v, %v; order reads %d", got, err, orderReads)
+	}
+}
+
 func TestPayPalCaptureRecoversOmittedPurchaseUnitMetadata(t *testing.T) {
 	s := &Service{Client: &http.Client{Transport: paypalTestTransport(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {

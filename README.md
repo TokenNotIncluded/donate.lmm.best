@@ -127,6 +127,8 @@ npx playwright install chromium
 npm run test:browser
 ```
 
+付款失败恢复、刷新重试、钱包返回和链上确认的检查范围及定向验收命令，见 [支付可靠性](docs/PAYMENT-RELIABILITY.md)。
+
 `make snapshot` 需要 GoReleaser，不会安装软件或发布远程版本。带版本标签的 CI 生成 GitHub 草稿 Release，审核后再公开。Actions 和构建镜像固定到版本/提交摘要；发布文件包含校验和。
 
 安装、systemd / OpenRC、反向代理、备份和恢复步骤见 [部署文档](docs/DEPLOYMENT.md)。MIT 开源。配置和脚本准备完成不代表已经部署，也不代表支付平台真实收款已经验证。

@@ -65,50 +65,11 @@ func (s *Service) evm(ctx context.Context, q Quote, id string) (Evidence, error)
 	if !strings.EqualFold(r.Hash, id) {
 		return Evidence{}, errors.New("rpc_unavailable")
 	}
-	if r.Status == "0x0" {
-		v := invalid("execution_failed")
-		v.State = "failed"
-		return v, nil
-	}
-	if r.Status != "0x1" {
+	if r.Status != "0x0" && r.Status != "0x1" {
 		return Evidence{}, errors.New("rpc_unavailable")
 	}
-	amount := new(big.Int)
-	tokenFound := false
-	recipientTopic := "0x" + strings.Repeat("0", 24) + strings.ToLower(q.Recipient[2:])
-	for _, l := range r.Logs {
-		if l.Removed || len(l.Topics) != 3 || !strings.EqualFold(l.Topics[0], transferTopic) {
-			continue
-		}
-		if !strings.EqualFold(l.Address, q.Token.Contract) {
-			continue
-		}
-		tokenFound = true
-		incoming := strings.EqualFold(l.Topics[2], recipientTopic)
-		outgoing := strings.EqualFold(l.Topics[1], recipientTopic)
-		if !incoming && !outgoing {
-			continue
-		}
-		if len(l.Data) != 66 || !strings.HasPrefix(l.Data, "0x") {
-			return Evidence{}, errors.New("rpc_unavailable")
-		}
-		v, ok := new(big.Int).SetString(l.Data[2:], 16)
-		if !ok {
-			return Evidence{}, errors.New("rpc_unavailable")
-		}
-		if incoming {
-			amount.Add(amount, v)
-		}
-		if outgoing {
-			amount.Sub(amount, v)
-		}
-	}
-	if amount.Sign() <= 0 {
-		if tokenFound {
-			return invalid("wrong_recipient"), nil
-		}
-		return invalid("wrong_token"), nil
-	}
+	// A failed or mismatched receipt can belong to a block that was replaced.
+	// Establish canonicality and finality before making failure terminal too.
 	block, e := hexUint(r.Block)
 	if e != nil {
 		return Evidence{}, e
@@ -132,7 +93,7 @@ func (s *Service) evm(ctx context.Context, q Quote, id string) (Evidence, error)
 	if e != nil || head < block {
 		return waiting(), nil
 	}
-	v := Evidence{State: "confirming", Amount: amount.String(), Block: block, BlockHash: r.BlockHash, Time: int64(timestamp), Confirmations: head - block + 1}
+	v := Evidence{State: "confirming", Amount: "0", Block: block, BlockHash: r.BlockHash, Time: int64(timestamp), Confirmations: head - block + 1}
 	v.Final = v.Confirmations >= n.Confirmations
 	if n.Finality == "finalized" {
 		var finalized *evmBlock
@@ -149,6 +110,54 @@ func (s *Service) evm(ctx context.Context, q Quote, id string) (Evidence, error)
 			v.Final = v.Final && height >= block
 		}
 	}
+	if r.Status == "0x0" {
+		if !v.Final {
+			return waiting(), nil
+		}
+		failed := invalid("execution_failed")
+		failed.State = "failed"
+		return failed, nil
+	}
+	amount := new(big.Int)
+	tokenFound := false
+	recipientTopic := "0x" + strings.Repeat("0", 24) + strings.ToLower(q.Recipient[2:])
+	for _, l := range r.Logs {
+		if l.Removed || len(l.Topics) != 3 || !strings.EqualFold(l.Topics[0], transferTopic) {
+			continue
+		}
+		if !strings.EqualFold(l.Address, q.Token.Contract) {
+			continue
+		}
+		tokenFound = true
+		incoming := strings.EqualFold(l.Topics[2], recipientTopic)
+		outgoing := strings.EqualFold(l.Topics[1], recipientTopic)
+		if !incoming && !outgoing {
+			continue
+		}
+		if len(l.Data) != 66 || !strings.HasPrefix(l.Data, "0x") {
+			return Evidence{}, errors.New("rpc_unavailable")
+		}
+		units, ok := new(big.Int).SetString(l.Data[2:], 16)
+		if !ok {
+			return Evidence{}, errors.New("rpc_unavailable")
+		}
+		if incoming {
+			amount.Add(amount, units)
+		}
+		if outgoing {
+			amount.Sub(amount, units)
+		}
+	}
+	if amount.Sign() <= 0 {
+		if !v.Final {
+			return waiting(), nil
+		}
+		if tokenFound {
+			return invalid("wrong_recipient"), nil
+		}
+		return invalid("wrong_token"), nil
+	}
+	v.Amount = amount.String()
 	if v.Final {
 		v.State = "valid"
 	}

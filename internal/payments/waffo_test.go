@@ -61,12 +61,16 @@ func TestWaffoSignedCheckoutIncludesTaxInSelectedAmount(t *testing.T) {
 				Amount      string `json:"amount"`
 				TaxIncluded bool   `json:"taxIncluded"`
 			} `json:"priceSnapshot"`
-			ExternalID string            `json:"orderMerchantExternalId"`
-			Language   string            `json:"language"`
-			Metadata   map[string]string `json:"metadata"`
+			ExternalID          string            `json:"orderMerchantExternalId"`
+			Language            string            `json:"language"`
+			Metadata            map[string]string `json:"metadata"`
+			AllowPromotionCodes *bool             `json:"allowPromotionCodes"`
 		}
 		if json.Unmarshal(body, &in) != nil || in.Price.Amount != "12.34" || !in.Price.TaxIncluded || in.Currency != "USD" || in.ProductID != m.Config["product_id"] || in.ExternalID != "donation-123" || in.Metadata["method_id"] != m.ID || in.Language != "zh-Hans" {
 			t.Fatal(string(body))
+		}
+		if in.AllowPromotionCodes == nil || *in.AllowPromotionCodes {
+			t.Fatal("checkout must explicitly disable discounts to preserve the donation amount")
 		}
 		return paymentResponse(200, `{"data":{"sessionId":"cs_checkout-123","checkoutUrl":"https://checkout.waffo.ai/my-store/checkout/cs_checkout-123"}}`), nil
 	})}}

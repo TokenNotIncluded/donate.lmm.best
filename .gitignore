@@ -6,6 +6,7 @@
 /test-results/
 /playwright-report/
 /output/
+/.ssmcp/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

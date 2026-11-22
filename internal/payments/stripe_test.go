@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -78,6 +79,68 @@ func TestStripeRejectsMissingOrInvalidPersistedExpiry(t *testing.T) {
 		if err == nil {
 			t.Fatalf("invalid persisted expiry accepted: %q", expiry)
 		}
+	}
+}
+
+func TestStripeCheckoutClassifiesOnlyExplicitExpiryRejection(t *testing.T) {
+	const expired = `{"error":{"type":"invalid_request_error","param":"expires_at","message":"private provider details"}}`
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		wantExpired bool
+	}{
+		{"expired", http.StatusBadRequest, expired, true},
+		{"other parameter", http.StatusBadRequest, strings.Replace(expired, "expires_at", "currency", 1), false},
+		{"other error type", http.StatusBadRequest, strings.Replace(expired, "invalid_request_error", "idempotency_error", 1), false},
+		{"missing parameter", http.StatusBadRequest, `{"error":{"type":"invalid_request_error"}}`, false},
+		{"missing type", http.StatusBadRequest, `{"error":{"param":"expires_at"}}`, false},
+		{"malformed body", http.StatusBadRequest, `{"error":`, false},
+		{"oversized body", http.StatusBadRequest, expired + strings.Repeat(" ", 1<<20), false},
+		{"rate limit", http.StatusTooManyRequests, expired, false},
+		{"provider failure", http.StatusInternalServerError, expired, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{Client: &http.Client{Transport: paymentTestTransport(func(*http.Request) (*http.Response, error) {
+				return paymentResponse(tc.status, tc.body), nil
+			})}}
+			in := CheckoutRequest{ID: "d_123", AmountMinor: 1234, Currency: "USD", ReturnURL: "https://example.com/", CancelURL: "https://example.com/", ExpiresAt: time.Now().Add(20 * time.Minute).Format(time.RFC3339Nano)}
+			_, err := s.Checkout(context.Background(), stripeTestMethod(), in)
+			if err == nil || errors.Is(err, ErrCheckoutExpired) != tc.wantExpired {
+				t.Fatalf("checkout error = %v; want expired %v", err, tc.wantExpired)
+			}
+			if strings.Contains(SafeError(err), "private provider details") {
+				t.Fatal("provider response leaked to the donor")
+			}
+		})
+	}
+}
+
+func TestStripeCheckoutRetryPreservesRequestAfterNetworkFailure(t *testing.T) {
+	attempts := 0
+	var firstBody, firstKey string
+	in := CheckoutRequest{ID: "d_retry", AmountMinor: 1234, Currency: "USD", ReturnURL: "https://example.com/", CancelURL: "https://example.com/", ExpiresAt: time.Now().Add(20 * time.Minute).Format(time.RFC3339Nano)}
+	s := &Service{Client: &http.Client{Transport: paymentTestTransport(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts++
+		if attempts == 1 {
+			firstBody, firstKey = string(body), req.Header.Get("Idempotency-Key")
+			return nil, errors.New("connection lost after provider accepted checkout")
+		}
+		if string(body) != firstBody || req.Header.Get("Idempotency-Key") != firstKey || firstKey != "donation-d_retry" {
+			t.Fatal("retry changed the original checkout parameters or idempotency key")
+		}
+		return paymentResponse(http.StatusOK, `{"id":"cs_test_retry","url":"https://checkout.stripe.com/c/pay/cs_test_retry"}`), nil
+	})}}
+	if _, err := s.Checkout(context.Background(), stripeTestMethod(), in); err == nil || errors.Is(err, ErrCheckoutExpired) {
+		t.Fatalf("unknown network outcome classified as expiration: %v", err)
+	}
+	got, err := s.Checkout(context.Background(), stripeTestMethod(), in)
+	if err != nil || got.Reference != "cs_test_retry" || attempts != 2 {
+		t.Fatalf("idempotent retry = %+v, %v; attempts %d", got, err, attempts)
 	}
 }
 

@@ -303,6 +303,15 @@ func (a *App) createDonation(w http.ResponseWriter, r *http.Request) {
 	}
 	result, e := a.Payments.Checkout(r.Context(), m, a.checkoutRequest(d, m))
 	if e != nil {
+		// A definite Stripe expiry-parameter rejection cannot create a session.
+		// Keep ambiguous failures retryable with the original key and parameters,
+		// and never overwrite a payment confirmed while the provider was replying.
+		if m.Type == "stripe" && errors.Is(e, payments.ErrCheckoutExpired) {
+			if _, err := a.DB.Exec("UPDATE donations SET status='expired' WHERE id=? AND status='pending' AND provider_ref='' AND checkout_url=''", d.ID); err != nil {
+				internalError(w)
+				return
+			}
+		}
 		if current, readErr := a.donation(d.ID); readErr == nil {
 			d = current
 		}

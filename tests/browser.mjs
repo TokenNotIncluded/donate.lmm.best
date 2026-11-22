@@ -1,5 +1,6 @@
 // npm ci && npx playwright install chromium && npm run test:browser
 // Only donor lifecycle regressions: DONATE_BROWSER_FOCUS=lifecycle npm run test:browser
+// Only payment retry regressions: DONATE_BROWSER_FOCUS=checkout npm run test:browser
 // Uses an isolated temporary SQLite database. No live payment provider is contacted.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
@@ -245,6 +246,143 @@ async function waitForSignal(signal, description) {
       timer=setTimeout(() => reject(new Error(`Timed out waiting for ${description}`)),15_000);
     })]);
   } finally {clearTimeout(timer);}
+}
+async function checkoutReliabilityScenarios() {
+  const context=await browser.newContext({locale:'en-US',viewport:{width:390,height:844}});
+  const page=await context.newPage();watch(page);
+  const site=(await api(context,'/api/site')).data;
+  site.methods=[{id:'retry-fixture',type:'custom',name:'Fixture QR',qr_url:'/favicon.svg',checkout_url:''}];
+  site.currencies=['USD','JPY'];site.currency='USD';site.language_currencies={en:'USD'};site.presets=[15];
+  site.collect_name=true;site.collect_email=true;site.collect_message=true;
+  const sessionSeen=deferred(),sessionRelease=deferred(),checkoutSeen=deferred(),checkoutRelease=deferred();
+  let holdSession=false,postMode='disconnect';
+  let sessionState={authenticated:false,user:null,csrf_token:'',passkey_count:0};
+  const requests=[];
+  await context.route(`${base}/api/site`,route=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(site)}));
+  await context.route(`${base}/api/source`,route=>route.fulfill({status:200,contentType:'application/json',body:'{}'}));
+  await context.route(`${base}/api/donor/session`,async route=>{
+    if(holdSession){sessionSeen.resolve();await sessionRelease.promise;}
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(sessionState)});
+  });
+  await context.route(`${base}/api/donations`,async route=>{
+    requests.push({body:route.request().postDataJSON(),key:route.request().headers()['idempotency-key']});
+    if(postMode==='disconnect'){await route.abort('connectionreset');return;}
+    if(postMode==='hang'){checkoutSeen.resolve();await checkoutRelease.promise;await route.abort('timedout').catch(()=>{});return;}
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({id:`retry-${requests.length}`,status_token:'retry-capability',status:'pending',qr_url:'/favicon.svg',can_cancel:true,custom:true})});
+  });
+  await context.route(/\/api\/donations\/retry-\d+\?/,route=>{
+    const id=new URL(route.request().url()).pathname.split('/').at(-1);
+    return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({id,status:'pending',amount_minor:1500,currency:'USD',qr_url:'/favicon.svg',can_cancel:true,custom:true})});
+  });
+  const fillIntent=async()=>{
+    await visible(page,'#donate-button');
+    await page.locator('#currency').selectOption('USD');await page.locator('#amount').fill('15');
+    await page.locator('.donor-details').evaluate(element=>{element.open=true;});
+    await page.locator('#donor-name').fill('Private retry fixture');
+    await page.locator('#donor-email').fill('checkout-private@example.test');
+    await page.locator('#donor-message').fill('Retry without a second payment');
+  };
+  try {
+    await step('Slow checkout freezes the submitted amount, currency and channel; duplicate activation creates one request',async()=>{
+      const startup=page.waitForResponse(`${base}/api/donor/session`);await page.goto(base);await startup;await fillIntent();
+      holdSession=true;
+      await page.locator('#donate-button').click();await waitForSignal(sessionSeen,'checkout session refresh');
+      for(const selector of ['#amount','#currency','#language','#donor-name','#donor-public-thanks','input[name=method_id]','#random-amount'])assert.equal(await page.locator(selector).first().isDisabled(),true,`${selector} must remain fixed while payment is being prepared`);
+      await page.locator('#donation-form').evaluate(form=>form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));
+      holdSession=false;sessionRelease.resolve();
+      await visible(page,'#form-error');
+      await textIncludes(page,'#form-error','The connection was interrupted. Please retry.');
+      assert.equal(requests.length,1);assert.equal(requests[0].body.amount_minor,1500);assert.equal(requests[0].body.currency,'USD');
+      assert.equal(requests[0].body.method_id,'retry-fixture');assert.equal(requests[0].body.email,'checkout-private@example.test');
+      assert.equal(await page.locator('#amount').isEnabled(),true);assert.equal(await page.locator('#donate-button').isEnabled(),true);
+      await noOverflow(page);await page.screenshot({path:resolve(artifacts,'checkout-retry-error-390.png'),fullPage:true});
+    });
+    await step('A lost create response survives reload with the same idempotency key and no stored donor details',async()=>{
+      const pending=await page.evaluate(()=>sessionStorage.getItem('donate-pending-checkout'));
+      assert.ok(pending);assert.match(JSON.parse(pending).fingerprint,/^[a-f0-9]{64}$/);
+      assert.equal(JSON.parse(pending).key,requests[0].key);
+      for(const privateValue of ['checkout-private@example.test','Private retry fixture','Retry without a second payment'])assert.ok(!pending.includes(privateValue));
+      postMode='success';await page.reload();await fillIntent();await page.locator('#donate-button').click();await visible(page,'#checkout-qr');
+      assert.equal(requests.length,2);assert.equal(requests[1].key,requests[0].key);assert.deepEqual(requests[1].body,requests[0].body);
+      assert.equal(await page.evaluate(()=>sessionStorage.getItem('donate-pending-checkout')),null);
+      await textIncludes(page,'#checkout-amount','15.00');await noOverflow(page);
+    });
+    await step('An explicit new donation gets a new key; a hung request times out and reuses its key on retry',async()=>{
+      await page.locator('#new-donation').click();await fillIntent();await page.clock.install();postMode='hang';
+      await page.locator('#donate-button').click();await waitForSignal(checkoutSeen,'hanging checkout');
+      assert.notEqual(requests[2].key,requests[1].key);
+      await page.clock.fastForward(75_001);await textIncludes(page,'#form-error','timed out');
+      assert.equal(await page.locator('#donate-button').isEnabled(),true);assert.equal(await page.locator('#currency').isEnabled(),true);
+      checkoutRelease.resolve();postMode='success';
+      await page.locator('#donate-button').click();await visible(page,'#checkout-qr');
+      assert.equal(requests[3].key,requests[2].key);assert.deepEqual(requests[3].body,requests[2].body);
+      await page.screenshot({path:resolve(artifacts,'checkout-recovered-390.png'),fullPage:true});
+    });
+    await step('Corrupt retry keys are replaced, different accounts never share a key, and unavailable storage never blocks checkout',async()=>{
+      await page.locator('#new-donation').click();await fillIntent();postMode='disconnect';
+      await page.locator('#donate-button').click();await visible(page,'#form-error');
+      const guest=requests.at(-1);
+      await page.evaluate(()=>{const pending=JSON.parse(sessionStorage.getItem('donate-pending-checkout'));pending.key='x'.repeat(81);sessionStorage.setItem('donate-pending-checkout',JSON.stringify(pending));});
+      await page.reload();await fillIntent();await page.locator('#donate-button').click();await visible(page,'#form-error');
+      const repaired=requests.at(-1);assert.match(repaired.key,/^[a-zA-Z0-9_-]{20,80}$/);assert.notEqual(repaired.key,guest.key);
+      sessionState={authenticated:true,user:{id:'retry-account',name:'Retry account'},donor_id:'retry-account',csrf_token:'fixture-csrf',passkey_count:1};
+      postMode='success';await page.reload();await fillIntent();await page.locator('#donate-button').click();await visible(page,'#checkout-qr');
+      assert.notEqual(requests.at(-1).key,repaired.key);assert.deepEqual(requests.at(-1).body,guest.body);
+      await page.locator('#new-donation').click();await fillIntent();
+      await page.evaluate(()=>{for(const name of ['getItem','setItem','removeItem'])Storage.prototype[name]=()=>{throw new DOMException('Storage is unavailable','SecurityError');};});
+      await page.locator('#donate-button').click();await visible(page,'#checkout-qr');
+      assert.equal(await page.locator('#form-error').isVisible(),false);
+    });
+  }finally {sessionRelease.resolve();checkoutRelease.resolve();await context.close();}
+}
+async function walletCheckoutRecoveryScenario() {
+  const context=await browser.newContext({locale:'en-US'}),page=await context.newPage();watch(page);
+  await context.route(`${base}/wallet-fixture`,route=>route.fulfill({status:200,contentType:'text/html',body:'<!doctype html><div id="crypto-panel"></div><div id="thanks-crypto-summary"></div><div id="checkout-amount"></div><div id="checkout-title"></div><div id="checkout-copy"></div><div id="checkout-instructions"></div><div id="status-detail"></div><button id="cancel-payment"></button><span id="status-refresh-label"></span>'}));
+  try {
+    await step('A wallet result arriving after returning to a new checkout is submitted to the original order without overwriting the current screen',async()=>{
+      await page.goto(`${base}/wallet-fixture`);
+      await page.evaluate(async()=>{
+        window.EventSource=class {addEventListener(){} close(){}};
+        window.walletCalls=[];window.transactionRequests=[];window.appliedReceipts=[];
+        window.ethereum={request:async({method})=>{
+          window.walletCalls.push(method);
+          if(method==='eth_requestAccounts')return [`0x${'1'.repeat(40)}`];
+          if(method==='eth_chainId')return '0x1';
+          if(method==='eth_call')return '0x3b9aca00';
+          if(method==='eth_sendTransaction')return new Promise(resolve=>{window.releaseBroadcast=resolve;});
+          throw new Error(`Unexpected wallet request ${method}`);
+        }};
+        const crypto={family:'evm',asset:'USDC',network:'ethereum',network_name:'Ethereum',token_label:'USDC',chain_id:1,token_contract:`0x${'2'.repeat(40)}`,recipient:`0x${'3'.repeat(40)}`,remaining_units:'15000000',expected:'15',received:'0',observed:'0',minimum:'15',remaining:'15',tolerance_bps:0,overpaid:'0',state:'open',transactions:[],explorer:'https://example.test/tx/',payment_uri:'ethereum:fixture',revision:1,accept_late:false};
+        window.firstReceipt={id:'wallet-first',status_token:'first-capability',status:'pending',expires_at:new Date(Date.now()+600000).toISOString(),crypto};
+        window.activeReceipt=window.firstReceipt;
+        const {createCryptoUI}=await import('/crypto.js');
+        window.walletUI=createCryptoUI({getCheckout:()=>window.activeReceipt,getLocale:()=> 'en',applyStatus:receipt=>window.appliedReceipts.push(receipt),request:async(path,options)=>{window.transactionRequests.push({path,body:JSON.parse(options.body)});if(window.holdVerification)return new Promise((resolve,reject)=>{window.rejectVerification=reject;});return window.firstReceipt;}});
+        window.walletUI.render(window.activeReceipt);
+      });
+      await page.locator('#crypto-wallet').click();await page.waitForFunction(()=>!!window.releaseBroadcast);
+      await page.evaluate(()=>{
+        window.activeReceipt={...window.firstReceipt,id:'wallet-second',status_token:'second-capability',crypto:{...window.firstReceipt.crypto,network:'polygon',network_name:'Polygon',chain_id:137}};
+        window.walletUI.render(window.activeReceipt);
+        window.releaseBroadcast(`0x${'4'.repeat(64)}`);
+      });
+      await page.waitForFunction(()=>window.transactionRequests.length===1 && !document.querySelector('#crypto-wallet').disabled);
+      const state=await page.evaluate(()=>({requests:window.transactionRequests,applied:window.appliedReceipts,active:window.activeReceipt.id,saved:sessionStorage.getItem('donate-chain-tx-wallet-first'),sent:window.walletCalls.filter(method=>method==='eth_sendTransaction').length}));
+      assert.deepEqual(state.requests,[{path:'/api/donations/wallet-first/transactions',body:{status_token:'first-capability',network:'ethereum',tx_id:`0x${'4'.repeat(64)}`}}]);
+      assert.deepEqual(state.applied,[]);assert.equal(state.active,'wallet-second');assert.equal(state.saved,`0x${'4'.repeat(64)}`);assert.equal(state.sent,1);
+      await textIncludes(page,'#crypto-network-summary','Polygon');
+      await page.evaluate(()=>{window.holdVerification=true;});
+      await page.locator('#crypto-tx').fill(`0x${'5'.repeat(64)}`);await page.locator('#crypto-tx-form button').click();
+      await page.waitForFunction(()=>!!window.rejectVerification);
+      await page.evaluate(()=>{
+        window.activeReceipt={...window.firstReceipt,id:'wallet-third',status_token:'third-capability'};
+        window.walletUI.render(window.activeReceipt);
+        window.rejectVerification(new Error('Old transaction validation failed'));
+      });
+      await page.waitForFunction(()=>!document.querySelector('#crypto-wallet').disabled);
+      await hidden(page,'#crypto-tx-error');assert.equal(await page.locator('#crypto-tx').getAttribute('aria-invalid'),null);
+      assert.equal(await page.evaluate(()=>window.activeReceipt.id),'wallet-third');
+    });
+  }finally {await context.close();}
 }
 async function donorLifecycleScenarios() {
   const context = await browser.newContext({locale:'en-US',viewport:{width:1440,height:1050}});
@@ -792,7 +930,7 @@ try {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
   browser = await chromium.launch({headless:true,executablePath});
   const focus=process.env.DONATE_BROWSER_FOCUS;
-  assert.ok(!focus || focus==='lifecycle','DONATE_BROWSER_FOCUS must be unset or lifecycle');
+  assert.ok(!focus || ['lifecycle','checkout'].includes(focus),'DONATE_BROWSER_FOCUS must be unset, lifecycle or checkout');
   if(!focus) {
   const adminContext = await browser.newContext({locale:'en-US',viewport:{width:1440,height:1050}});
   const admin = await adminContext.newPage();
@@ -1520,7 +1658,9 @@ try {
   await verifySeparateCookies();
 
   }
-  await donorLifecycleScenarios();
+  if(focus!=='checkout')await donorLifecycleScenarios();
+  if(focus!=='lifecycle')await checkoutReliabilityScenarios();
+  if(focus!=='lifecycle')await walletCheckoutRecoveryScenario();
   if(!focus)await checkoutVisualScenarios();
 
   assert.deepEqual(scriptErrors,[],'Uncaught browser JavaScript errors');

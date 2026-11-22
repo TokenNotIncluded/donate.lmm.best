@@ -66,6 +66,12 @@ defaultPolicies.en.privacy+="\n\nIf you allow public thanks, your nickname (or A
 Object.assign(ui['zh-CN'],{thankYou:'谢谢你的捐赠。',backToDonation:'返回捐赠页',cancelPayment:'取消支付',cancelling:'正在取消…',expiredTitle:'已过期',expiredCopy:'付款若已提交，请勿重复支付。',cancelledCopy:'付款若已提交，请勿重复支付。'});
 Object.assign(ui['zh-TW'],{thankYou:'謝謝你的捐贈。',backToDonation:'返回捐贈頁',cancelPayment:'取消支付',cancelling:'正在取消…',expiredTitle:'已過期',expiredCopy:'若已提交付款，請勿重複支付。',cancelledCopy:'若已提交付款，請勿重複支付。'});
 Object.assign(ui.en,{thankYou:'Thank you for your donation.',backToDonation:'Back to Donate',cancelPayment:'Cancel payment',cancelling:'Cancelling…',expiredTitle:'Expired',expiredCopy:'If you already submitted payment, do not pay again.',cancelledCopy:'If you already submitted payment, do not pay again.'});
+ui['zh-CN'].requestTimedOut='连接超时，请重试。';
+ui['zh-TW'].requestTimedOut='連線逾時，請重試。';
+ui.en.requestTimedOut='The connection timed out. Please retry.';
+ui['zh-CN'].networkInterrupted='网络连接中断，请稍后重试。';
+ui['zh-TW'].networkInterrupted='網路連線中斷，請稍後重試。';
+ui.en.networkInterrupted='The connection was interrupted. Please retry.';
 const waffoRangesMinor={USD:[100,1000000],EUR:[100,940000],GBP:[100,815000],HKD:[800,7760000],JPY:[100,1600000],CNY:[100,100000]};
 let site = null;
 let projectId = new URL(location.href).searchParams.get('project') || '';
@@ -80,6 +86,7 @@ let verifiedCheckout = null;
 let checkoutSequence = 0;
 let cancellationBusy = false;
 const receiptStoragePrefix = 'donate-receipt:';
+const pendingCheckoutStorageKey = 'donate-pending-checkout';
 const returnedReceipt = receiptFromLocation();
 let pollTimer;
 let expiryTimer;
@@ -89,17 +96,48 @@ const t = key => ui[locale][key] ?? ui.en[key] ?? key;
 const exponent = value => value === 'JPY' ? 0 : 2;
 const storeValue = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
 const readStored = key => { try { return localStorage.getItem(key); } catch { return null; } };
+function clearPendingCheckout() {
+  donationFingerprint='';donationIdempotency='';
+  try {sessionStorage.removeItem(pendingCheckoutStorageKey);}catch{}
+}
+async function checkoutIdempotencyKey(fingerprint) {
+  if(fingerprint===donationFingerprint && donationIdempotency)return donationIdempotency;
+  let digest='';
+  try {digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(fingerprint))),byte=>byte.toString(16).padStart(2,'0')).join('');}catch{}
+  let pending;
+  try {pending=JSON.parse(sessionStorage.getItem(pendingCheckoutStorageKey));}catch{}
+  const reusable=digest && pending?.fingerprint===digest && /^[a-zA-Z0-9_-]{20,80}$/.test(pending?.key || '');
+  donationFingerprint=fingerprint;
+  donationIdempotency=reusable ? pending.key : crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(24)),byte=>byte.toString(16).padStart(2,'0')).join('');
+  // Persist only an opaque intent digest and retry key, never donor details.
+  if(digest){try {sessionStorage.setItem(pendingCheckoutStorageKey,JSON.stringify({fingerprint:digest,key:donationIdempotency}));}catch{}}
+  return donationIdempotency;
+}
+function lockDonationInputs() {
+  const controls=$$('#donation-form input, #donation-form select, #donation-form textarea, #donation-form button, #language').map(element=>({element,disabled:element.disabled}));
+  controls.forEach(({element})=>{element.disabled=true;});
+  $('#donation-form').setAttribute('aria-busy','true');
+  return ()=>{controls.forEach(({element,disabled})=>{if(element.isConnected)element.disabled=disabled;});$('#donation-form').removeAttribute('aria-busy');};
+}
 const chainUI=createCryptoUI({request,getCheckout:()=>activeCheckout,getLocale:()=>locale,applyStatus:status=>{
   if(!activeCheckout || status.id!==activeCheckout.id)return;
   verifiedCheckout=status;Object.assign(activeCheckout,status,{pollError:false});renderCheckout();
 }});
 
-async function request(path, options = {}) {
-  const response = await fetch(path, { credentials:'same-origin', ...options, headers:{Accept:'application/json', ...(options.body ? {'Content-Type':'application/json'} : {}), ...options.headers} });
-  let result;
-  try { result = await response.json(); } catch { throw new Error(t('requestFailed')); }
-  if (!response.ok) {const error=new Error(result.error || t('requestFailed'));error.status=response.status;error.reason=result.reason;throw error;}
-  return result;
+async function request(path, {timeoutMs=75000,signal,...options} = {}) {
+  const controller=new AbortController();
+  const abort=()=>controller.abort(signal?.reason);
+  if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+  let timedOut=false;
+  const timeout=setTimeout(()=>{timedOut=true;controller.abort();},timeoutMs);
+  try {
+    const response = await fetch(path, { credentials:'same-origin', ...options, signal:controller.signal, headers:{Accept:'application/json', ...(options.body ? {'Content-Type':'application/json'} : {}), ...options.headers} });
+    let result=null;
+    if(response.status!==204){try {result=await response.json();}catch{throw new Error(t('requestFailed'));}}
+    if(!response.ok){const error=new Error(result?.error || t('requestFailed'));error.status=response.status;error.reason=result?.reason;throw error;}
+    return result;
+  }catch(error){if(timedOut)throw new Error(t('requestTimedOut'));if(error instanceof TypeError)throw new Error(t('networkInterrupted'));throw error;}
+  finally{clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
 }
 function money(amountMinor, unit) {
   try { return new Intl.NumberFormat(locale, {style:'currency',currency:unit, maximumFractionDigits:exponent(unit)}).format(amountMinor / 10 ** exponent(unit)); }
@@ -428,21 +466,24 @@ $('#donation-form').addEventListener('submit',async event=>{
   if(waffoRange && (amountMinor<waffoRange[0] || amountMinor>waffoRange[1])) {$('#amount-error').textContent=t('waffoAmountRange').replace('{min}',money(waffoRange[0],currency)).replace('{max}',money(waffoRange[1],currency));$('#amount-error').hidden=false;$('#amount').focus();return;}
   if(method?.type==='paypal' && currency==='TWD' && amountMinor%100!==0) {$('#amount-error').textContent=t('paypalTWD');$('#amount-error').hidden=false;$('#amount').focus();return;}
   if(site.collect_email && !$('#donor-email').checkValidity()){$('#form-error').textContent=t('emailInvalid');$('#form-error').hidden=false;$('.donor-details').open=true;$('#donor-email').focus();return;}
+  const intent={amount_minor:amountMinor,currency,method_id:selected.value,...(method?.type==='crypto'?{crypto_network:$('#crypto-network').value,crypto_asset:$('#crypto-asset').value}:{}),project_id:activeProject?.id || '',name:site.collect_name ? $('#donor-name').value.trim() : '',email:site.collect_email ? $('#donor-email').value.trim() : '',message:site.collect_message ? $('#donor-message').value.trim() : '',public:$('#donor-public').checked,public_thanks:$('#donor-public-thanks').checked,accepted_terms:true};
+  const body=JSON.stringify(intent);
+  const unlockInputs=lockDonationInputs();
   submissionBusy=true;$('#donate-button').disabled=true;$('#donate-button span').textContent=t('donating');renderDonorAccount();
   try {
     const identityBeforeSubmit=donorIdentity();const identityWasKnown=donorSessionKnown;
     try {await refreshDonorSession();}catch{}
     if(identityWasKnown && identityBeforeSubmit!==donorIdentity())throw new Error(t(donorSession.authenticated?'sessionChanged':'sessionExpired'));
-    const body=JSON.stringify({amount_minor:amountMinor,currency,method_id:selected.value,...(method?.type==='crypto'?{crypto_network:$('#crypto-network').value,crypto_asset:$('#crypto-asset').value}:{}),project_id:activeProject?.id || '',name:site.collect_name ? $('#donor-name').value.trim() : '',email:site.collect_email ? $('#donor-email').value.trim() : '',message:site.collect_message ? $('#donor-message').value.trim() : '',public:$('#donor-public').checked,public_thanks:$('#donor-public-thanks').checked,accepted_terms:true});
     const fingerprint=`${donorIdentity()}\n${body}`;
-    if(fingerprint!==donationFingerprint || !donationIdempotency){donationFingerprint=fingerprint;donationIdempotency=crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(24)),byte=>byte.toString(16).padStart(2,'0')).join('');}
-    const donation=await request('/api/donations',{method:'POST',body,headers:{'Idempotency-Key':donationIdempotency,...(donorSession.authenticated && donorSession.csrf_token ? {'X-CSRF-Token':donorSession.csrf_token} : {})}});
+    const idempotencyKey=await checkoutIdempotencyKey(fingerprint);
+    const donation=await request('/api/donations',{method:'POST',body,headers:{'Idempotency-Key':idempotencyKey,...(donorSession.authenticated && donorSession.csrf_token ? {'X-CSRF-Token':donorSession.csrf_token} : {})}});
     if(!donation.id || !donation.status_token)throw new Error(t('requestFailed'));
-    showCheckout({...donation,amount_minor:amountMinor,currency,custom:method?.type==='custom'});
+    showCheckout({...donation,amount_minor:intent.amount_minor,currency:intent.currency,custom:method?.type==='custom'});
+    clearPendingCheckout();
     const checkout=safeCheckoutURL(donation.checkout_url);
     if(checkout && method?.type!=='custom')location.assign(checkout);
   }catch(error){$('#form-error').textContent=error.message || t('requestFailed');$('#form-error').hidden=false;}
-  finally{submissionBusy=false;$('#donate-button').disabled=donorBusy || projectBlocked() || !$('input[name=method_id]:not(:disabled)');$('#donate-button span').textContent=t('donate');renderDonorAccount();}
+  finally{unlockInputs();submissionBusy=false;$('#donate-button').disabled=donorBusy || projectBlocked() || !$('input[name=method_id]:not(:disabled)');$('#donate-button span').textContent=t('donate');renderDonorAccount();}
 });
 $('#amount').addEventListener('input',()=>{$('#amount-error').hidden=true;markPreset();});
 $('#random-amount').addEventListener('click',randomizeAmount);
@@ -454,7 +495,7 @@ $('#close-policy').addEventListener('click',()=>$('#policy-dialog').close());
 $('#policy-dialog').addEventListener('click',event=>{if(event.target===$('#policy-dialog')){const box=event.target.getBoundingClientRect();if(event.clientX<box.left || event.clientX>box.right || event.clientY<box.top || event.clientY>box.bottom)event.target.close();}});
 $('#status-refresh').addEventListener('click',()=>{pollCount=0;pollStatus(true);});
 $('#cancel-payment').addEventListener('click',cancelPayment);
-function returnToDonation(){chainUI.stop();clearTimeout(pollTimer);clearTimeout(expiryTimer);checkoutSequence++;activeCheckout=null;verifiedCheckout=null;cancellationBusy=false;donationFingerprint='';donationIdempotency='';$('#donor-public-thanks').checked=false;$('#checkout-status').hidden=true;$('#donation-thanks').hidden=true;$('#donation-form').hidden=false;$('#custom-copy').hidden=$('#site-tagline').hidden && $('#site-description').hidden;const url=new URL(location.href);url.searchParams.delete('donation');url.searchParams.delete('status_token');url.searchParams.delete('cancelled');history.replaceState(null,'',url);renderRecent();renderAnnouncement();renderProjects();renderDonorAccount();$('#amount').focus();}
+function returnToDonation(){chainUI.stop();clearTimeout(pollTimer);clearTimeout(expiryTimer);checkoutSequence++;activeCheckout=null;verifiedCheckout=null;cancellationBusy=false;clearPendingCheckout();$('#donor-public-thanks').checked=false;$('#checkout-status').hidden=true;$('#donation-thanks').hidden=true;$('#donation-form').hidden=false;$('#custom-copy').hidden=$('#site-tagline').hidden && $('#site-description').hidden;const url=new URL(location.href);url.searchParams.delete('donation');url.searchParams.delete('status_token');url.searchParams.delete('cancelled');history.replaceState(null,'',url);renderRecent();renderAnnouncement();renderProjects();renderDonorAccount();$('#amount').focus();}
 $('#new-donation').addEventListener('click',returnToDonation);
 $('#thanks-back').addEventListener('click',returnToDonation);
 let logoClicks=[];
@@ -477,11 +518,7 @@ const donorIdentity=()=>donorSession.authenticated ? donorSession.donor_id || do
 async function donorRequest(path,options={}) {
   const method=options.method || 'GET';
   const headers=method!=='GET' && donorSession.authenticated && donorSession.csrf_token ? {'X-CSRF-Token':donorSession.csrf_token,...options.headers} : options.headers;
-  const response=await fetch(`/api/donor${path}`,{credentials:'same-origin',...options,headers:{Accept:'application/json',...(options.body ? {'Content-Type':'application/json'} : {}),...headers}});
-  let result=null;
-  if(response.status!==204) {try {result=await response.json();}catch{throw new Error(t('requestFailed'));}}
-  if(!response.ok) {const error=new Error(result?.error || t('requestFailed'));error.status=response.status;throw error;}
-  return result;
+  return request(`/api/donor${path}`,{timeoutMs:15000,...options,headers});
 }
 function setDonorSession(state,{explicit=false}={}) {
   const before=donorIdentity();

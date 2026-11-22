@@ -64,12 +64,23 @@ func (s *Service) checkoutStripe(ctx context.Context, m Method, in CheckoutReque
 		return CheckoutResult{}, fmt.Errorf("Stripe checkout request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return CheckoutResult{}, fmt.Errorf("Stripe checkout returned HTTP %d", resp.StatusCode)
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil || len(body) > 1<<20 {
 		return CheckoutResult{}, errors.New("cannot read Stripe checkout response")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if resp.StatusCode == http.StatusBadRequest {
+			var rejection struct {
+				Error struct {
+					Type  string `json:"type"`
+					Param string `json:"param"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(body, &rejection) == nil && rejection.Error.Type == "invalid_request_error" && rejection.Error.Param == "expires_at" {
+				return CheckoutResult{}, ErrCheckoutExpired
+			}
+		}
+		return CheckoutResult{}, fmt.Errorf("Stripe checkout returned HTTP %d", resp.StatusCode)
 	}
 	var session stripeSession
 	if json.Unmarshal(body, &session) != nil || !validReference(session.ID) || !strings.HasPrefix(session.ID, "cs_") || !providerCheckoutURL(session.URL, "checkout.stripe.com") {
