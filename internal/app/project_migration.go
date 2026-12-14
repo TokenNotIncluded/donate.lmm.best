@@ -44,6 +44,11 @@ func (a *App) migrateProjects() error {
 			return err
 		}
 	}
+	if !exists["tier_id"] {
+		if _, err = tx.Exec("ALTER TABLE donations ADD COLUMN tier_id TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
 	if !exists["public_thanks"] {
 		if _, err = tx.Exec("ALTER TABLE donations ADD COLUMN public_thanks INTEGER NOT NULL DEFAULT 0 CHECK(public_thanks IN (0,1))"); err != nil {
 			return err
@@ -51,6 +56,9 @@ func (a *App) migrateProjects() error {
 	}
 	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS donation_project_totals
 ON donations(project_id,status,currency,paid_at,amount_minor) WHERE project_id<>'';
+CREATE TRIGGER IF NOT EXISTS donation_tier_immutable
+BEFORE UPDATE OF tier_id ON donations WHEN NEW.tier_id<>OLD.tier_id
+BEGIN SELECT RAISE(ABORT,'a support tier cannot change'); END;
 CREATE TRIGGER IF NOT EXISTS donation_project_immutable
 BEFORE UPDATE OF project_id ON donations WHEN NEW.project_id<>OLD.project_id
 BEGIN SELECT RAISE(ABORT,'a donation project cannot change'); END;`); err != nil {
@@ -60,8 +68,8 @@ BEGIN SELECT RAISE(ABORT,'a donation project cannot change'); END;`); err != nil
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version < 4 {
-		if _, err = tx.Exec("PRAGMA user_version=4"); err != nil {
+	if version < 5 {
+		if _, err = tx.Exec("PRAGMA user_version=5"); err != nil {
 			return err
 		}
 	}

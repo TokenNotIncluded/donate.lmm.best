@@ -88,6 +88,11 @@ let cancellationBusy = false;
 const receiptStoragePrefix = 'donate-receipt:';
 const pendingCheckoutStorageKey = 'donate-pending-checkout';
 const returnedReceipt = receiptFromLocation();
+const requestedTier = returnedReceipt ? null : new URL(location.href).searchParams.get('tier');
+let supportTier = null;
+Object.assign(ui['zh-CN'],{subscribe:'订阅人类',oneTime:'一次性支付，不自动续费',confirmTier:'确认一次性支持',humanContact:'邮件联系人类',supported:'谢谢你的支持。'});
+Object.assign(ui['zh-TW'],{subscribe:'訂閱人類',oneTime:'一次性付款，不會自動續費',confirmTier:'確認一次性支持',humanContact:'寄信聯絡人類',supported:'謝謝你的支持。'});
+Object.assign(ui.en,{subscribe:'Subscribe to a Human',oneTime:'One-time payment. No automatic renewal.',confirmTier:'Confirm one-time support',humanContact:'Email a human',supported:'Thank you for your support.'});
 let pollTimer;
 let expiryTimer;
 let pollCount = 0;
@@ -221,6 +226,11 @@ function applyLanguage() {
   $$('[data-i18n]').forEach(element => setMultiline(element,t(element.dataset.i18n)));
   $$('[data-placeholder]').forEach(element => element.placeholder = t(element.dataset.placeholder));
   $('#language').value = locale;
+  $('#subscribe-link').href='/subscribe?lang='+encodeURIComponent(locale);
+  if(supportTier){
+    $('label[for=amount]').textContent=supportTier.name+' · '+t('oneTime');
+    $('#donate-button span').textContent=t('confirmTier');
+  }
   $('#language').setAttribute('aria-label',t('language'));
   $('#presets').setAttribute('aria-label',t('amount'));
   $('#random-amount').setAttribute('aria-label',t('randomAmount'));
@@ -247,15 +257,20 @@ function applyLanguage() {
   renderDonorAccount();
 }
 function setCurrency(value, keepAmount = true) {
+  if(supportTier) {
+    value=supportTier.currency;
+    $('#amount').value=String(supportTier.amount_minor/10**exponent(value));
+    keepAmount=true;
+  }
   const available = site?.currencies?.length ? site.currencies : ['USD','CNY','TWD','EUR','GBP','HKD','JPY'];
   currency = available.includes(value) ? value : available.includes(site?.currency) ? site.currency : available[0];
   $('#currency').replaceChildren(...available.map(unit=>{const option=document.createElement('option');option.value=unit;option.textContent=unit;return option;}));
-  $('#currency').disabled=projectBlocked();
+  $('#currency').disabled=!!supportTier || projectBlocked();
   $('#currency').value=currency;
   $('#currency-symbol').textContent=currencySymbol(currency);
   if(!keepAmount || !$('#amount').value) $('#amount').value=String(site?.presets?.[1] || site?.presets?.[0] || 15);
   $('#amount-error').hidden=true;
-  renderPresets();
+  if(!supportTier)renderPresets();
   renderMethods();
 }
 function renderPresets() {
@@ -291,7 +306,7 @@ function randomizeAmount() {
 function renderMethods() {
   const old=$('input[name=method_id]:checked')?.value;
   const container=$('#payment-methods');container.replaceChildren();
-  const methods=site?.methods || [];
+  const methods=(site?.methods || []).filter(method=>!supportTier || method.type!=='crypto');
   if(!methods.length) {const note=document.createElement('p');note.className='empty-note';note.textContent=t('noMethods');container.append(note);$('#donate-button').disabled=true;renderRandomAmount();return;}
   methods.forEach((method,index) => {
     const label=document.createElement('label');label.className='method';
@@ -372,8 +387,15 @@ function renderCheckout() {
   $('#support-section').hidden=!!receipt || !$('#recent-support').children.length;
   if(receipt){$('#thanks-amount').textContent=money(receipt.amount_minor,receipt.currency);$('#thanks-currency').textContent=receipt.currency;if(enteringThanks && !$('dialog[open]'))thanks.focus();}
   else {$('#thanks-amount').textContent='';$('#thanks-currency').textContent='';}
+  const contact=$('#thanks-contact');
+  contact.hidden=!(receipt?.tier_id && receipt.contact_url?.startsWith('mailto:'));
+  if(contact.hidden)contact.removeAttribute('href');
+  else contact.href=receipt.contact_url;
+  $('#thanks-title').textContent=t(receipt?.tier_id?'supported':'thankYou');
+  $('#thanks-back span').textContent=t(receipt?.tier_id?'backDonate':'backToDonation');
   const receiptProject=receipt?.project_id && typeof receipt.project_name==='string' ? receipt.project_name : '';
-  $('#thanks-project').textContent=receiptProject;$('#thanks-project').hidden=!receiptProject;
+  const receiptLabel=receipt?.tier_name || receiptProject;
+  $('#thanks-project').textContent=receiptLabel;$('#thanks-project').hidden=!receiptLabel;
   renderAnnouncement();
   renderProjects();
   const needsVerification=['paid','confirmed','completed','succeeded'].includes(activeCheckout.status) && !receipt;
@@ -455,10 +477,10 @@ async function cancelPayment() {
   }
 }
 $('#donation-form').addEventListener('submit',async event=>{
-  event.preventDefault();if(submissionBusy || donorBusy || !site || projectBlocked())return;
+  event.preventDefault();if(submissionBusy || donorBusy || !site || projectBlocked() || (requestedTier!==null && !supportTier))return;
   $('#form-error').hidden=true;$('#amount-error').hidden=true;
   let amountMinor;
-  try {amountMinor=parseAmount();}catch(error){$('#amount-error').textContent=error.message;$('#amount-error').hidden=false;$('#amount').focus();return;}
+  try {amountMinor=supportTier?.amount_minor ?? parseAmount();}catch(error){$('#amount-error').textContent=error.message;$('#amount-error').hidden=false;$('#amount').focus();return;}
   const selected=$('input[name=method_id]:checked');
   if(!selected || selected.disabled){$('#form-error').textContent=t('chooseMethod');$('#form-error').hidden=false;return;}
   const method=site.methods.find(item=>item.id===selected.value);
@@ -466,7 +488,7 @@ $('#donation-form').addEventListener('submit',async event=>{
   if(waffoRange && (amountMinor<waffoRange[0] || amountMinor>waffoRange[1])) {$('#amount-error').textContent=t('waffoAmountRange').replace('{min}',money(waffoRange[0],currency)).replace('{max}',money(waffoRange[1],currency));$('#amount-error').hidden=false;$('#amount').focus();return;}
   if(method?.type==='paypal' && currency==='TWD' && amountMinor%100!==0) {$('#amount-error').textContent=t('paypalTWD');$('#amount-error').hidden=false;$('#amount').focus();return;}
   if(site.collect_email && !$('#donor-email').checkValidity()){$('#form-error').textContent=t('emailInvalid');$('#form-error').hidden=false;$('.donor-details').open=true;$('#donor-email').focus();return;}
-  const intent={amount_minor:amountMinor,currency,method_id:selected.value,...(method?.type==='crypto'?{crypto_network:$('#crypto-network').value,crypto_asset:$('#crypto-asset').value}:{}),project_id:activeProject?.id || '',name:site.collect_name ? $('#donor-name').value.trim() : '',email:site.collect_email ? $('#donor-email').value.trim() : '',message:site.collect_message ? $('#donor-message').value.trim() : '',public:$('#donor-public').checked,public_thanks:$('#donor-public-thanks').checked,accepted_terms:true};
+  const intent={...(supportTier ? {tier_id:supportTier.id} : {amount_minor:amountMinor,currency}),method_id:selected.value,...(method?.type==='crypto'?{crypto_network:$('#crypto-network').value,crypto_asset:$('#crypto-asset').value}:{}),project_id:activeProject?.id || '',name:site.collect_name ? $('#donor-name').value.trim() : '',email:site.collect_email ? $('#donor-email').value.trim() : '',message:site.collect_message ? $('#donor-message').value.trim() : '',public:$('#donor-public').checked,public_thanks:$('#donor-public-thanks').checked,accepted_terms:true};
   const body=JSON.stringify(intent);
   const unlockInputs=lockDonationInputs();
   submissionBusy=true;$('#donate-button').disabled=true;$('#donate-button span').textContent=t('donating');renderDonorAccount();
@@ -478,12 +500,12 @@ $('#donation-form').addEventListener('submit',async event=>{
     const idempotencyKey=await checkoutIdempotencyKey(fingerprint);
     const donation=await request('/api/donations',{method:'POST',body,headers:{'Idempotency-Key':idempotencyKey,...(donorSession.authenticated && donorSession.csrf_token ? {'X-CSRF-Token':donorSession.csrf_token} : {})}});
     if(!donation.id || !donation.status_token)throw new Error(t('requestFailed'));
-    showCheckout({...donation,amount_minor:intent.amount_minor,currency:intent.currency,custom:method?.type==='custom'});
+    showCheckout({amount_minor:intent.amount_minor,currency:intent.currency,...donation,custom:method?.type==='custom'});
     clearPendingCheckout();
     const checkout=safeCheckoutURL(donation.checkout_url);
     if(checkout && method?.type!=='custom')location.assign(checkout);
   }catch(error){$('#form-error').textContent=error.message || t('requestFailed');$('#form-error').hidden=false;}
-  finally{unlockInputs();submissionBusy=false;$('#donate-button').disabled=donorBusy || projectBlocked() || !$('input[name=method_id]:not(:disabled)');$('#donate-button span').textContent=t('donate');renderDonorAccount();}
+  finally{unlockInputs();submissionBusy=false;$('#donate-button').disabled=donorBusy || projectBlocked() || !$('input[name=method_id]:not(:disabled)');$('#donate-button span').textContent=t(supportTier?'confirmTier':'donate');renderDonorAccount();}
 });
 $('#amount').addEventListener('input',()=>{$('#amount-error').hidden=true;markPreset();});
 $('#random-amount').addEventListener('click',randomizeAmount);
@@ -495,7 +517,9 @@ $('#close-policy').addEventListener('click',()=>$('#policy-dialog').close());
 $('#policy-dialog').addEventListener('click',event=>{if(event.target===$('#policy-dialog')){const box=event.target.getBoundingClientRect();if(event.clientX<box.left || event.clientX>box.right || event.clientY<box.top || event.clientY>box.bottom)event.target.close();}});
 $('#status-refresh').addEventListener('click',()=>{pollCount=0;pollStatus(true);});
 $('#cancel-payment').addEventListener('click',cancelPayment);
-function returnToDonation(){chainUI.stop();clearTimeout(pollTimer);clearTimeout(expiryTimer);checkoutSequence++;activeCheckout=null;verifiedCheckout=null;cancellationBusy=false;clearPendingCheckout();$('#donor-public-thanks').checked=false;$('#checkout-status').hidden=true;$('#donation-thanks').hidden=true;$('#donation-form').hidden=false;$('#custom-copy').hidden=$('#site-tagline').hidden && $('#site-description').hidden;const url=new URL(location.href);url.searchParams.delete('donation');url.searchParams.delete('status_token');url.searchParams.delete('cancelled');history.replaceState(null,'',url);renderRecent();renderAnnouncement();renderProjects();renderDonorAccount();$('#amount').focus();}
+function returnToDonation(){
+  if(supportTier || verifiedCheckout?.tier_id){location.replace('/subscribe?lang='+encodeURIComponent(locale));return;}
+  chainUI.stop();clearTimeout(pollTimer);clearTimeout(expiryTimer);checkoutSequence++;activeCheckout=null;verifiedCheckout=null;cancellationBusy=false;clearPendingCheckout();$('#donor-public-thanks').checked=false;$('#checkout-status').hidden=true;$('#donation-thanks').hidden=true;$('#donation-form').hidden=false;$('#custom-copy').hidden=$('#site-tagline').hidden && $('#site-description').hidden;const url=new URL(location.href);url.searchParams.delete('donation');url.searchParams.delete('status_token');url.searchParams.delete('cancelled');history.replaceState(null,'',url);renderRecent();renderAnnouncement();renderProjects();renderDonorAccount();$('#amount').focus();}
 $('#new-donation').addEventListener('click',returnToDonation);
 $('#thanks-back').addEventListener('click',returnToDonation);
 let logoClicks=[];
@@ -695,12 +719,19 @@ async function start(){
     const initial=await Promise.allSettled([request('/api/site'),readProjects()]);
     if(initial[0].status==='rejected')throw initial[0].reason;
     site=initial[0].value;locale=selectLocale();
+    if(requestedTier!==null){
+      const catalog=await request('/api/subscribe?lang='+encodeURIComponent(locale));
+      supportTier=catalog.tiers.find(tier=>tier.id===requestedTier && tier.checkout_url);
+      if(!supportTier || projectId){location.replace('/subscribe?lang='+encodeURIComponent(locale));return;}
+      $('#amount').readOnly=true;
+      for(const selector of ['#random-amount','#presets','#public-thanks-label','#public-thanks-note'])$(selector).hidden=true;
+    }
     if(initial[1].status==='fulfilled')projects=initial[1].value;else projectError='projectLoadFailed';
     if(projectId){try {activeProject=projects.find(item=>item.id===projectId) || await readProject(projectId);projectError='';}catch(error){projectError=error.status===404?'projectUnavailable':'projectLoadFailed';}}
     const languages=(site.languages || supportedLocales).filter(language=>supportedLocales.includes(language));
     $$('#language option').forEach(option=>{option.hidden=!languages.includes(option.value);option.disabled=option.hidden;});
     $('#name-field').hidden=!site.collect_name;$('#email-field').hidden=!site.collect_email;$('#message-field').hidden=!site.collect_message;
-    $('#public-consent-label').hidden=!site.collect_name && !site.collect_message;
+    $('#public-consent-label').hidden=!!supportTier || (!site.collect_name && !site.collect_message);
     $('.donor-details').hidden=!site.collect_name && !site.collect_email && !site.collect_message;
     if(site.contact_email){$('#contact-link').href=`mailto:${site.contact_email}`;$('#contact-link').hidden=false;}
     chainUI.source();applyLanguage();setCurrency(activeProject?.currency || site.language_currencies?.[locale] || {'zh-CN':'CNY','zh-TW':'TWD',en:'USD'}[locale],false);renderRecent();

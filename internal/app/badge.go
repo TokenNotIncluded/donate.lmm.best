@@ -163,7 +163,7 @@ func (a *App) publicBadgeAt(w http.ResponseWriter, r *http.Request, now time.Tim
 		return
 	}
 	start, periodLabel := badgePeriod(o.Period, o.Lang, now)
-	where := "status='confirmed' AND currency=? AND paid_at GLOB '????-??-??T??:??:??*Z' AND (" + badgePaidTime + ")<=?"
+	where := "status='confirmed' AND tier_id='' AND currency=? AND paid_at GLOB '????-??-??T??:??:??*Z' AND (" + badgePaidTime + ")<=?"
 	args := []any{o.Currency, now.UTC().Format(badgeTimeFormat)}
 	if !start.IsZero() {
 		where += " AND (" + badgePaidTime + ")>=?"

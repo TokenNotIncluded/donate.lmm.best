@@ -63,6 +63,14 @@ Passkey 全部丢失时，停止服务并通过命令行重置：
 
 管理员也可用已有的后台 Passkey 在首页登录，捐款归入固定的个人账号；首页登录只建立捐赠者会话。后台仍须单独验证管理员凭证，普通用户及其备用 Passkey 无法进入后台。命令行重置管理员登录后，旧管理员 Passkey 不能再用于登录，新管理员 Passkey 可继续使用原有的捐赠记录。
 
+## 订阅人类
+
+访问 `/subscribe` 查看 Plus、Pro、Ultra 三档。每次只支付所选档位的固定金额。到账后可点击「邮件联系人类」，自行发送邮件，与维护者商定并记录支持期限和续期。站点不会自动扣款、续期、提醒或发放权益。
+
+默认仅预览。确认 [档位价格和三语权益](internal/app/subscribe.go) 后，配置站点联系邮箱、启用人民币和对应的收款方式，设置 `DONATE_SUBSCRIPTIONS_ENABLED=true` 并重启。修改档位配置后需重新构建。请保留已用过的档位 ID，方便核对历史收款。
+
+只读接口 `GET /api/subscribe?lang=zh-CN` 也支持 `zh-TW` 和 `en`。付款类型为 `one_time`，人民币金额 `amount_minor` 以分为单位。Agent 可推荐档位并提供 `url` 和 `contact_url`。开放付款时，`checkout_url` 仅打开结账页，由人确认支付。收款记录和 CSV 保留 `tier_id`，这类收款单独记账，不计入捐款统计、筹款进度或徽章。
+
 ## 收款
 
 提供 Waffo Pancake、Stripe、PayPal 连接，以及自定义付款链接和上传捐赠二维码。支付平台的商户账号、密钥和回调设置需要自行配置；连接参数见 [支付配置](docs/PAYMENTS.md)。Waffo 的店铺选择和商品管理见 [Waffo 商品配置](docs/WAFFO-CATALOG.md)。

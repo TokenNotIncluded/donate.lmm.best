@@ -700,7 +700,7 @@ func TestProjectMigrationPreservesSchema3LedgerCredentialsSettingsAndRetries(t *
 		if err = a.DB.QueryRow("SELECT password_enabled FROM auth_state WHERE id=1").Scan(&passwordEnabled); err != nil || passwordEnabled {
 			t.Fatalf("migration re-enabled password login: %v", err)
 		}
-		if err = a.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+		if err = a.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
 			t.Fatalf("project schema version = %d, error=%v", version, err)
 		}
 		if countRows(t, a, "projects") != 0 || countRows(t, a, "donations") != 2 || countRows(t, a, "notification_jobs") != 1 {

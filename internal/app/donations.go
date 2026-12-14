@@ -43,24 +43,25 @@ type Donation struct {
 	ExpiresAt      string `json:"expires_at"`
 	ProjectID      string `json:"project_id"`
 	ProjectName    string `json:"project_name"`
+	TierID         string `json:"tier_id,omitempty"`
 	PublicThanks   bool   `json:"public_thanks"`
 }
 
-const donationStorageColumns = "id,status_token,amount_minor,currency,method_id,method_type,method_name,name,email,message,public,status,source,provider_ref,reference,created_at,paid_at,checkout_url,checkout_key,checkout_digest,donor_user_id,expires_at,project_id,public_thanks"
+const donationStorageColumns = "id,status_token,amount_minor,currency,method_id,method_type,method_name,name,email,message,public,status,source,provider_ref,reference,created_at,paid_at,checkout_url,checkout_key,checkout_digest,donor_user_id,expires_at,project_id,public_thanks,tier_id"
 const donationColumns = donationStorageColumns + ",coalesce((SELECT name FROM projects WHERE projects.id=donations.project_id),'')"
 
 type scanner interface{ Scan(...any) error }
 
 func scanDonation(s scanner) (Donation, error) {
 	var d Donation
-	e := s.Scan(&d.ID, &d.StatusToken, &d.AmountMinor, &d.Currency, &d.MethodID, &d.MethodType, &d.MethodName, &d.Name, &d.Email, &d.Message, &d.Public, &d.Status, &d.Source, &d.ProviderRef, &d.Reference, &d.CreatedAt, &d.PaidAt, &d.CheckoutURL, &d.CheckoutKey, &d.CheckoutDigest, &d.DonorUserID, &d.ExpiresAt, &d.ProjectID, &d.PublicThanks, &d.ProjectName)
+	e := s.Scan(&d.ID, &d.StatusToken, &d.AmountMinor, &d.Currency, &d.MethodID, &d.MethodType, &d.MethodName, &d.Name, &d.Email, &d.Message, &d.Public, &d.Status, &d.Source, &d.ProviderRef, &d.Reference, &d.CreatedAt, &d.PaidAt, &d.CheckoutURL, &d.CheckoutKey, &d.CheckoutDigest, &d.DonorUserID, &d.ExpiresAt, &d.ProjectID, &d.PublicThanks, &d.TierID, &d.ProjectName)
 	return d, e
 }
 func (a *App) donation(id string) (Donation, error) {
 	return scanDonation(a.DB.QueryRow("SELECT "+donationColumns+" FROM donations WHERE id=?", id))
 }
 func insertDonation(tx *sql.Tx, d Donation) error {
-	args := []any{d.ID, d.StatusToken, d.AmountMinor, d.Currency, d.MethodID, d.MethodType, d.MethodName, d.Name, d.Email, d.Message, d.Public, d.Status, d.Source, d.ProviderRef, d.Reference, d.CreatedAt, d.PaidAt, d.CheckoutURL, d.CheckoutKey, d.CheckoutDigest, d.DonorUserID, d.ExpiresAt, d.ProjectID, d.PublicThanks}
+	args := []any{d.ID, d.StatusToken, d.AmountMinor, d.Currency, d.MethodID, d.MethodType, d.MethodName, d.Name, d.Email, d.Message, d.Public, d.Status, d.Source, d.ProviderRef, d.Reference, d.CreatedAt, d.PaidAt, d.CheckoutURL, d.CheckoutKey, d.CheckoutDigest, d.DonorUserID, d.ExpiresAt, d.ProjectID, d.PublicThanks, d.TierID}
 	_, e := tx.Exec("INSERT INTO donations("+donationStorageColumns+") VALUES("+strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+")", args...)
 	return e
 }
@@ -88,6 +89,7 @@ type donationInput struct {
 	PaidAt        string      `json:"paid_at"`
 	Reference     string      `json:"reference"`
 	ProjectID     string      `json:"project_id,omitempty"`
+	TierID        string      `json:"tier_id,omitempty"`
 	PublicThanks  consentFlag `json:"public_thanks,omitempty"`
 }
 
@@ -172,6 +174,20 @@ func (a *App) createDonation(w http.ResponseWriter, r *http.Request) {
 		internalError(w)
 		return
 	}
+	if in.TierID != "" {
+		tier, ok := humanTierByID(in.TierID)
+		if !ok || in.ProjectID != "" {
+			fail(w, http.StatusBadRequest, "支持档位无效或与筹款项目冲突")
+			return
+		}
+		if !tier.available(s) {
+			fail(w, http.StatusForbidden, "暂未开放档位付款")
+			return
+		}
+		// Normalize before validation, idempotency, storage and provider checkout.
+		in.AmountMinor, in.Currency = tier.AmountMinor, tier.Currency
+		in.Public, in.PublicThanks = false, false
+	}
 	if !s.Site.CollectName {
 		in.Name = ""
 	}
@@ -242,7 +258,7 @@ func (a *App) createDonation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := time.Now().UTC()
-		d = Donation{ID: randomToken(), StatusToken: randomToken(), AmountMinor: in.AmountMinor, Currency: in.Currency, MethodID: m.ID, MethodType: m.Type, MethodName: m.Name, Name: strings.TrimSpace(in.Name), Email: in.Email, Message: strings.TrimSpace(in.Message), Public: in.Public, Status: "pending", Source: "checkout", CreatedAt: now.Format(time.RFC3339Nano), CheckoutKey: key, CheckoutDigest: requestDigest, DonorUserID: donorUserID, ProjectID: in.ProjectID, ProjectName: projectName, PublicThanks: bool(in.PublicThanks)}
+		d = Donation{ID: randomToken(), StatusToken: randomToken(), AmountMinor: in.AmountMinor, Currency: in.Currency, MethodID: m.ID, MethodType: m.Type, MethodName: m.Name, Name: strings.TrimSpace(in.Name), Email: in.Email, Message: strings.TrimSpace(in.Message), Public: in.Public, Status: "pending", Source: "checkout", CreatedAt: now.Format(time.RFC3339Nano), CheckoutKey: key, CheckoutDigest: requestDigest, DonorUserID: donorUserID, ProjectID: in.ProjectID, ProjectName: projectName, TierID: in.TierID, PublicThanks: bool(in.PublicThanks)}
 		if m.Type != "custom" {
 			d.ExpiresAt = now.Add(hostedCheckoutLifetime).Format(time.RFC3339Nano)
 		}
@@ -358,6 +374,9 @@ func (a *App) checkoutResponse(w http.ResponseWriter, d Donation, m payments.Met
 		checkoutURL = m.CheckoutURL
 	}
 	response := map[string]any{"id": d.ID, "status": d.Status, "status_token": d.StatusToken, "expires_at": d.ExpiresAt, "can_cancel": d.Status == "pending" && d.Source == "checkout", "project_id": d.ProjectID, "project_name": d.ProjectName, "public_thanks": d.PublicThanks}
+	if d.TierID != "" {
+		response["tier_id"], response["amount_minor"], response["currency"] = d.TierID, d.AmountMinor, d.Currency
+	}
 	if m.Type == "crypto" {
 		view, e := a.cryptoView(d.ID)
 		if e != nil {
@@ -389,6 +408,16 @@ func (a *App) donationStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := receiptStatus(d)
+	if d.TierID != "" {
+		response["tier_id"] = d.TierID
+		if d.Status == "confirmed" {
+			tier, _ := humanTierByID(d.TierID)
+			response["tier_name"] = tier.Name
+			if s, err := a.settings(); err == nil {
+				response["contact_url"] = humanContact(s.Site, tier.Name)
+			}
+		}
+	}
 	if d.MethodType == "crypto" && d.Source == "checkout" {
 		view, e := a.cryptoView(d.ID)
 		if e != nil {

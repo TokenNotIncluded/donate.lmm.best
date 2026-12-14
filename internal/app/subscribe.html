@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0b0b">
+  <title>{{.Title}} · {{.SiteName}}</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="alternate" type="application/json" href="/api/subscribe?lang={{.Lang}}">
+  <link rel="stylesheet" href="/coffee.css">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/subscribe.css">
+  <script defer src="/coffee.js"></script>
+  <script defer src="/subscribe.js"></script>
+</head>
+<body>
+  <div class="page subscribe-page">
+    <header class="site-header">
+      <a href="/" class="identity" aria-label="{{.Back}}">
+        <pre class="coffee-logo" aria-hidden="true">   )  (
+    (  )
+  .----.
+  |    |)
+  '----'
+ --------  </pre>
+        <span id="site-name">{{.SiteName}}</span>
+      </a>
+      <form action="/subscribe" class="language-control">
+        <select name="lang" id="language" aria-label="{{.Language}}">
+          {{range .Languages}}<option value="{{.}}" {{if eq . $.Lang}}selected{{end}}>{{index $.LanguageNames .}}</option>{{end}}
+        </select>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        <noscript><button class="text-link">{{.Language}}</button></noscript>
+      </form>
+    </header>
+    <main>
+      <h1>{{.Title}}</h1>
+      <p class="payment-note">{{.Once}}{{if not .Open}}<span>{{.Preview}}</span>{{end}}</p>
+      <div class="tiers">
+        {{range .Tiers}}
+        <article class="tier" id="{{.ID}}">
+          <h2>{{.Name}}</h2>
+          <p class="tier-price">{{.Price}}</p>
+          <ul>{{range .Benefits}}<li>{{.}}</li>{{end}}</ul>
+          {{if .CheckoutURL}}
+          <a class="donate-button" href="{{.CheckoutURL}}">{{$.Button}}</a>
+          {{else}}
+          <button class="donate-button" disabled>{{$.Button}}</button>
+          {{end}}
+        </article>
+        {{end}}
+      </div>
+      <footer>
+        {{if .ContactURL}}<a id="human-contact" href="{{.ContactURL}}">{{.Contact}}</a>{{end}}
+        <p>{{.Details}}</p>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

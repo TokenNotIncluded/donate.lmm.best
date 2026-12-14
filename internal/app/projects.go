@@ -116,7 +116,7 @@ func ProjectProgress(raised, target int64) float64 {
 func (a *App) projectTotals(ctx context.Context, q projectQueryer, p *Project, now time.Time) error {
 	p.ByCurrency = []ProjectCurrencyTotal{}
 	totals := map[string]*ProjectCurrencyTotal{}
-	rows, err := q.QueryContext(ctx, "SELECT currency,amount_minor,paid_at FROM donations WHERE project_id=? AND status='confirmed' ORDER BY currency", p.ID)
+	rows, err := q.QueryContext(ctx, "SELECT currency,amount_minor,paid_at FROM donations WHERE project_id=? AND status='confirmed' AND tier_id='' ORDER BY currency", p.ID)
 	if err != nil {
 		return err
 	}

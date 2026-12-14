@@ -235,6 +235,8 @@ func (a *App) Routes() http.Handler {
 		respond(w, 200, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/site", a.site)
+	mux.HandleFunc("GET /subscribe", a.subscribe)
+	mux.HandleFunc("GET /api/subscribe", a.subscribe)
 	a.cryptoRoutes(mux)
 	mux.HandleFunc("GET /api/source", a.sourceInfo)
 	mux.HandleFunc("GET /terms", a.legal)

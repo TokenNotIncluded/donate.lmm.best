@@ -36,10 +36,10 @@ func (a *App) stats(currency string) (Stats, error) {
 	}
 	defer tx.Rollback()
 	result := Stats{Currency: currency, ByCurrency: []CurrencyTotal{}, Methods: []MethodTotal{}, Daily: []DailyTotal{}}
-	if e := tx.QueryRow("SELECT count(*),coalesce(sum(amount_minor),0) FROM donations WHERE status='confirmed' AND currency=?", currency).Scan(&result.Count, &result.TotalMinor); e != nil {
+	if e := tx.QueryRow("SELECT count(*),coalesce(sum(amount_minor),0) FROM donations WHERE status='confirmed' AND tier_id='' AND currency=?", currency).Scan(&result.Count, &result.TotalMinor); e != nil {
 		return result, e
 	}
-	rows, e := tx.Query("SELECT currency,count(*),sum(amount_minor) FROM donations WHERE status='confirmed' GROUP BY currency ORDER BY currency")
+	rows, e := tx.Query("SELECT currency,count(*),sum(amount_minor) FROM donations WHERE status='confirmed' AND tier_id='' GROUP BY currency ORDER BY currency")
 	if e != nil {
 		return result, e
 	}
@@ -56,7 +56,7 @@ func (a *App) stats(currency string) (Stats, error) {
 	if e != nil {
 		return result, e
 	}
-	rows, e = tx.Query("SELECT method_id,method_name,currency,count(*),sum(amount_minor) FROM donations WHERE status='confirmed' GROUP BY method_id,method_name,currency ORDER BY sum(amount_minor) DESC")
+	rows, e = tx.Query("SELECT method_id,method_name,currency,count(*),sum(amount_minor) FROM donations WHERE status='confirmed' AND tier_id='' GROUP BY method_id,method_name,currency ORDER BY sum(amount_minor) DESC")
 	if e != nil {
 		return result, e
 	}
@@ -73,7 +73,7 @@ func (a *App) stats(currency string) (Stats, error) {
 	if e != nil {
 		return result, e
 	}
-	rows, e = tx.Query("SELECT substr(paid_at,1,10),currency,count(*),sum(amount_minor) FROM donations WHERE status='confirmed' AND paid_at>=date('now','-90 days') GROUP BY substr(paid_at,1,10),currency ORDER BY substr(paid_at,1,10)")
+	rows, e = tx.Query("SELECT substr(paid_at,1,10),currency,count(*),sum(amount_minor) FROM donations WHERE status='confirmed' AND tier_id='' AND paid_at>=date('now','-90 days') GROUP BY substr(paid_at,1,10),currency ORDER BY substr(paid_at,1,10)")
 	if e != nil {
 		return result, e
 	}
@@ -116,7 +116,7 @@ func (a *App) site(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawSite["stats"] = st
-	rows, e := a.DB.Query("SELECT name,amount_minor,currency,method_name,paid_at,message FROM donations WHERE status='confirmed' AND public=1 ORDER BY paid_at DESC LIMIT 12")
+	rows, e := a.DB.Query("SELECT name,amount_minor,currency,method_name,paid_at,message FROM donations WHERE status='confirmed' AND tier_id='' AND public=1 ORDER BY paid_at DESC LIMIT 12")
 	if e != nil {
 		internalError(w)
 		return

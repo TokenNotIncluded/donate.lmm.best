@@ -19,7 +19,7 @@ const binary = resolve(fixture, 'donate');
 const port = Number(process.env.DONATE_TEST_PORT || 8098);
 const base = `http://localhost:${port}`;
 const artifacts = resolve(root, 'output/playwright');
-const env = {...process.env, DONATE_DATA_DIR:dataDir, DONATE_PUBLIC_URL:base, DONATE_ADDR:`127.0.0.1:${port}`};
+const env = {...process.env, DONATE_SUBSCRIPTIONS_ENABLED:'true', DONATE_DATA_DIR:dataDir, DONATE_PUBLIC_URL:base, DONATE_ADDR:`127.0.0.1:${port}`};
 let server, browser, lastPage;
 let serverLog = '';
 const scriptErrors = [];
@@ -868,6 +868,90 @@ async function projectLifecycleScenarios(admin,adminContext,donorContext,methodI
   } finally {await guestContext.close();await owner.close();}
 }
 
+async function subscriptionScenario(admin,methodID) {
+  const context=await browser.newContext({locale:'en-US'});
+  const page=await context.newPage();
+  watch(page);
+  let posts=0;
+  page.on('request',request=>{if(request.method()==='POST' && request.url()===base+'/api/donations')posts++;});
+  try {
+    await step('One-time tiers match the public catalog in all three languages on mobile and desktop',async()=>{
+      await page.goto(base);
+      await textIncludes(page,'#subscribe-link','Subscribe to a Human');
+      await page.locator('#subscribe-link').click();
+      await visible(page,'.tier');
+      for(const lang of ['zh-CN','zh-TW','en']){
+        await Promise.all([page.waitForURL('**/subscribe?lang='+lang),page.locator('#language').selectOption(lang)]);
+        const catalog=(await api(context,'/api/subscribe?lang='+lang)).data;
+        assert.equal(catalog.payment_type,'one_time');
+        assert.equal(await page.locator('html').getAttribute('lang'),lang);
+        assert.equal(await page.locator('#human-contact').getAttribute('href'),catalog.contact_url);
+        assert.equal(catalog.tiers.length,3);
+        for(const tier of catalog.tiers){
+          const card=page.locator('#'+tier.id);
+          assert.equal(await card.locator('h2').textContent(),tier.name);
+          assert.equal(await card.locator('.tier-price').textContent(),'¥'+tier.amount_minor/100);
+          assert.deepEqual(await card.locator('li').allTextContents(),tier.benefits);
+          assert.equal(await card.locator('a').getAttribute('href'),tier.checkout_url);
+        }
+        for(const width of [1280,390,320]){
+          await page.setViewportSize({width,height:844});
+          await noOverflow(page);
+          const rects=await page.locator('.tier').evaluateAll(cards=>cards.map(card=>card.getBoundingClientRect().toJSON()));
+          assert.equal(rects.length,3);
+          for(let i=1;i<3;i++){
+            const prev=rects[i-1],cur=rects[i];
+            assert.ok(width>740 ? prev.top===cur.top && prev.right<cur.left : prev.left===cur.left && prev.bottom<cur.top);
+          }
+          if(lang==='zh-CN')await page.screenshot({path:resolve(artifacts,'subscribe-'+width+'.png'),fullPage:true});
+        }
+      }
+    });
+    await step('Human confirmation, fixed CNY checkout, ledger label, verified email link and separate totals',async()=>{
+      const before=(await api(context,'/api/stats?currency=CNY')).data;
+      await page.locator('#pro a').click();
+      await visible(page,'.method');
+      await page.locator('#language').selectOption('zh-TW');
+      await noOverflow(page);
+      assert.equal(await page.locator('#currency').inputValue(),'CNY');
+      assert.ok(await page.locator('#currency').isDisabled());
+      assert.equal(await page.locator('#amount').inputValue(),'29');
+      assert.ok(await page.locator('#amount').evaluate(input=>input.readOnly));
+      await hidden(page,'#presets');
+      await page.locator('label.method:has(input[value="'+methodID+'"])').click();
+      assert.equal(posts,0);
+      const [response]=await Promise.all([page.waitForResponse(r=>r.url()===base+'/api/donations'),page.locator('#donate-button').click()]);
+      const request=response.request().postDataJSON();
+      assert.equal(request.tier_id,'pro');
+      assert.equal(request.amount_minor,undefined);
+      assert.equal(request.currency,undefined);
+      const payment=await response.json();
+      assert.equal(payment.amount_minor,2900);
+      assert.equal(payment.currency,'CNY');
+      await visible(page,'#checkout-qr');
+      await hidden(page,'#thanks-contact');
+      await admin.locator('[data-view=ledger]').click();
+      await admin.locator('#ledger-refresh').click();
+      const confirm=admin.locator('[data-show-confirm="'+payment.id+'"]');
+      await visible(admin,'[data-show-confirm="'+payment.id+'"]');
+      await textIncludes(admin,'.donation-row:has([data-show-confirm="'+payment.id+'"]) .donation-meta','Pro');
+      await confirm.click();
+      const form=admin.locator('[data-confirm-id="'+payment.id+'"]');
+      await form.locator('input[name^=confirm-reference]').fill('tier-fixture-reference');
+      const [paid]=await Promise.all([admin.waitForResponse(r=>r.url().endsWith('/'+payment.id+'/confirm')),form.locator('button[type=submit]').click()]);
+      assert.equal(paid.status(),200);
+      await page.reload();
+      await visible(page,'#thanks-contact');
+      const email=new URL(await page.locator('#thanks-contact').getAttribute('href'));
+      assert.equal(email.protocol,'mailto:');
+      assert.equal(email.pathname,'maintainer@example.com');
+      assert.deepEqual([...email.searchParams],[['subject','订阅人类 · Pro']]);
+      assert.deepEqual((await api(context,'/api/stats?currency=CNY')).data,before);
+      assert.equal(posts,1);
+    });
+  } finally {await context.close();}
+}
+
 async function announcementScenario(admin,adminContext) {
   const context=await browser.newContext({locale:'en-US',viewport:{width:1440,height:1050}});
   const page=await context.newPage();watch(page);
@@ -1653,6 +1737,7 @@ try {
   });
   await announcementScenario(admin,adminContext);
   await projectLifecycleScenarios(admin,adminContext,donorContext,methodID);
+  await subscriptionScenario(admin,methodID);
   // This check revokes the copied administrator session on the server, so run
   // it after the administrator confirms the new public donation.
   await verifySeparateCookies();

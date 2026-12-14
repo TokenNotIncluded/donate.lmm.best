@@ -168,6 +168,10 @@ func (a *App) manualDonation(w http.ResponseWriter, r *http.Request) {
 		internalError(w)
 		return
 	}
+	if in.TierID != "" {
+		fail(w, http.StatusBadRequest, "档位仅支持通过结账页创建")
+		return
+	}
 	if e = validateDonation(in, s); e != nil {
 		fail(w, 400, e.Error())
 		return
@@ -330,13 +334,13 @@ func (a *App) exportDonations(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="donations.csv"`)
 	c := csv.NewWriter(w)
 	defer c.Flush()
-	_ = c.Write([]string{"id", "status", "amount_minor", "currency", "payment_method", "name", "email", "message", "public", "created_at", "paid_at", "source", "reference", "project_id", "project_name", "public_thanks"})
+	_ = c.Write([]string{"id", "status", "amount_minor", "currency", "payment_method", "name", "email", "message", "public", "created_at", "paid_at", "source", "reference", "project_id", "project_name", "public_thanks", "tier_id"})
 	for rows.Next() {
 		d, e := scanDonation(rows)
 		if e != nil {
 			return
 		}
-		_ = c.Write([]string{d.ID, d.Status, strconv.FormatInt(d.AmountMinor, 10), d.Currency, safeCSV(d.MethodName), safeCSV(d.Name), safeCSV(d.Email), safeCSV(d.Message), strconv.FormatBool(d.Public), d.CreatedAt, d.PaidAt, d.Source, safeCSV(d.Reference), d.ProjectID, safeCSV(d.ProjectName), strconv.FormatBool(d.PublicThanks)})
+		_ = c.Write([]string{d.ID, d.Status, strconv.FormatInt(d.AmountMinor, 10), d.Currency, safeCSV(d.MethodName), safeCSV(d.Name), safeCSV(d.Email), safeCSV(d.Message), strconv.FormatBool(d.Public), d.CreatedAt, d.PaidAt, d.Source, safeCSV(d.Reference), d.ProjectID, safeCSV(d.ProjectName), strconv.FormatBool(d.PublicThanks), d.TierID})
 	}
 }
 func (a *App) listNotifications(w http.ResponseWriter, r *http.Request) {
